@@ -75,6 +75,202 @@ fn lateral_flatten_inputs_affect_rows_and_generated_values() {
     }
 }
 
+/// Each DISTINCT use of `sql` as `scope path: columns`, every column resolved.
+fn distinct_keys(dialect: DialectType, sql: &str, schema: Option<ValidationSchema>) -> Vec<String> {
+    let options = AnalyzeQueryOptions {
+        dialect,
+        schema,
+        ..Default::default()
+    };
+    let analysis = analyze_query(sql, options).unwrap();
+    analysis
+        .column_uses
+        .iter()
+        .filter(|usage| usage.context == polyglot_sql::ColumnUseContext::Distinct)
+        .map(|usage| {
+            let mut columns: Vec<_> = usage
+                .references
+                .iter()
+                .map(|r| {
+                    let r = &r.reference;
+                    assert_eq!(r.confidence, ReferenceConfidence::Resolved, "{sql}");
+                    let source = r.source_name.as_deref().unwrap_or_default();
+                    format!("{source}.{}", r.column).to_ascii_lowercase()
+                })
+                .collect();
+            columns.sort();
+            let (scope, path) = (&usage.scope_path, &usage.expression_path);
+            format!("{scope} {path}: {}", columns.join(", "))
+        })
+        .collect()
+}
+
+#[test]
+fn distinct_keys_are_column_uses() {
+    use polyglot_sql::ColumnUseContext;
+    use DialectType::{DuckDB, PostgreSQL, Snowflake};
+
+    let schema: ValidationSchema = serde_json::from_value(json!({"tables": [
+        {"schema":"s","name":"t","columns":[
+            {"name":"k","type":"INT"},{"name":"a","type":"INT"},{"name":"b","type":"INT"}
+        ]}
+    ]}))
+    .unwrap();
+    let uses = |dialect, sql: &str, schema| {
+        let options = AnalyzeQueryOptions {
+            dialect,
+            schema,
+            ..Default::default()
+        };
+        analyze_query(sql, options).unwrap().column_uses
+    };
+    for (dialect, sql, expected) in [
+        (
+            Snowflake,
+            "SELECT DISTINCT a, b FROM s.t",
+            &["root expressions[0]: s.t.a", "root expressions[1]: s.t.b"][..],
+        ),
+        (
+            DuckDB,
+            "SELECT a FROM (SELECT DISTINCT a, b FROM s.t) AS d",
+            &[
+                "root.derived[0] expressions[0]: s.t.a",
+                "root.derived[0] expressions[1]: s.t.b",
+            ],
+        ),
+        (
+            Snowflake,
+            "WITH c AS (SELECT DISTINCT a FROM s.t) SELECT a FROM c",
+            &["root.ctes[0] expressions[0]: s.t.a"],
+        ),
+        (
+            Snowflake,
+            "SELECT k FROM s.t WHERE EXISTS (SELECT DISTINCT a FROM s.t)",
+            &["root.subqueries[0] expressions[0]: s.t.a"],
+        ),
+        (
+            Snowflake,
+            "SELECT a FROM s.t EXCEPT SELECT DISTINCT b FROM s.t",
+            &["root.branches[1] expressions[0]: s.t.b"],
+        ),
+        // Unlike GROUP BY ALL, DISTINCT keys on aggregates and windows; a
+        // literal reads no column, and a number is not an ordinal.
+        (
+            DuckDB,
+            "SELECT DISTINCT 2 AS two, SUM(a) AS total, COUNT(*) AS n FROM s.t GROUP BY k",
+            &["root expressions[1]: s.t.a"],
+        ),
+        (
+            DuckDB,
+            "SELECT DISTINCT k, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) AS rn FROM s.t",
+            &[
+                "root expressions[0]: s.t.k",
+                "root expressions[1]: s.t.a, s.t.b",
+            ],
+        ),
+        (
+            DuckDB,
+            "SELECT DISTINCT (SELECT MAX(i.b) FROM s.t AS i WHERE i.k = o.k) AS m FROM s.t AS o",
+            &["root expressions[0]: s.t.b"],
+        ),
+        // A projection reads an input column first, else an earlier output.
+        (
+            PostgreSQL,
+            "SELECT DISTINCT b AS a, a AS c FROM s.t",
+            &["root expressions[0]: s.t.b", "root expressions[1]: s.t.a"],
+        ),
+        (
+            DuckDB,
+            "SELECT DISTINCT a + 1 AS x, x + 1 AS y FROM s.t",
+            &["root expressions[0]: s.t.a", "root expressions[1]: s.t.a"],
+        ),
+        // Each column of a star is a key of its own, as for GROUP BY ALL.
+        (
+            DuckDB,
+            "SELECT DISTINCT *, a + b AS c FROM s.t",
+            &[
+                "root distinct: s.t.k",
+                "root distinct: s.t.a",
+                "root distinct: s.t.b",
+                "root distinct: s.t.a, s.t.b",
+            ],
+        ),
+        // DISTINCT ON keys its list only: an ordinal or a bare output name
+        // stands for a projection, a name within an expression is an input.
+        (
+            DuckDB,
+            "SELECT DISTINCT ON (k, 2) a, b FROM s.t",
+            &["root distinct_on[0]: s.t.k", "root distinct_on[1]: s.t.b"],
+        ),
+        (
+            PostgreSQL,
+            "SELECT DISTINCT ON (a) k, b AS a FROM s.t",
+            &["root distinct_on[0]: s.t.b"],
+        ),
+        (
+            PostgreSQL,
+            "SELECT DISTINCT ON (a + 0) k, b AS a FROM s.t",
+            &["root distinct_on[0]: s.t.a"],
+        ),
+        (Snowflake, "SELECT a, b FROM s.t GROUP BY a, b", &[]),
+        (Snowflake, "SELECT a FROM s.t UNION SELECT b FROM s.t", &[]),
+    ] {
+        let actual = distinct_keys(dialect, sql, Some(schema.clone()));
+        assert_eq!(actual, expected, "{dialect}: {sql}");
+    }
+    // Without a schema too, a projection names neither its own alias nor a
+    // later one.
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT a + b AS a FROM t",
+            &["root expressions[0]: t.a, t.b"][..],
+        ),
+        (
+            "SELECT DISTINCT c + 1 AS x, a AS c FROM t",
+            &["root expressions[0]: t.c", "root expressions[1]: t.a"],
+        ),
+    ] {
+        assert_eq!(distinct_keys(DuckDB, sql, None), expected, "{sql}");
+    }
+    // GROUP BY ALL reads its keys through the same lookup.
+    let sql = "SELECT a + k AS a, SUM(k) FROM t GROUP BY ALL";
+    let group: Vec<_> = uses(DuckDB, sql, None)
+        .iter()
+        .flat_map(|usage| &usage.references)
+        .map(|r| r.reference.column.clone())
+        .collect();
+    assert_eq!(group, ["a", "k"], "{sql}");
+    // A filter branch reports its projection both as a set-operation filter
+    // and as a key of its DISTINCT.
+    let sql = "SELECT a FROM s.t INTERSECT SELECT DISTINCT b FROM s.t";
+    let contexts: Vec<_> = uses(Snowflake, sql, Some(schema.clone()))
+        .iter()
+        .map(|usage| (usage.scope_path.clone(), usage.context))
+        .collect();
+    let branch = "root.branches[1]".to_string();
+    let expected = [
+        ColumnUseContext::SetOperationFilter,
+        ColumnUseContext::Distinct,
+    ];
+    assert_eq!(
+        contexts,
+        expected.map(|context| (branch.clone(), context)),
+        "{sql}"
+    );
+
+    let sql = "SELECT DISTINCT ON (k) a, b + 1 AS c FROM s.t";
+    let found = uses(DuckDB, sql, Some(schema.clone()));
+    let span = found[0].span.unwrap();
+    assert_eq!(&sql[span.start..span.end], "k");
+    let sql = "SELECT DISTINCT a, b + 1 AS c FROM s.t";
+    let found = uses(Snowflake, sql, Some(schema));
+    assert_eq!(found[1].expression_sql, "b + 1");
+    assert_eq!(
+        serde_json::to_value(ColumnUseContext::Distinct).unwrap(),
+        "distinct"
+    );
+}
+
 #[test]
 fn group_by_all_reports_only_inferred_grouping_columns() {
     let schema: ValidationSchema = serde_json::from_value(json!({"tables": [
