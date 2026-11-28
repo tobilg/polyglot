@@ -243,13 +243,11 @@ impl<'a> Resolver<'a> {
                     Err(_) => Vec::new(), // Schema might not have this table
                 }
             }
-            Expression::Subquery(subquery) => {
-                // For subqueries, get named_selects from the inner query
-                apply_alias_columns(
-                    self.get_named_selects(&subquery.this),
-                    &subquery.column_aliases,
-                )
-            }
+            Expression::Subquery(subquery) => aliased_columns(
+                &subquery.this,
+                self.get_named_selects(&subquery.this),
+                &subquery.column_aliases,
+            ),
             Expression::Values(values) => self.get_values_column_names(values),
             Expression::Select(select) => {
                 // For derived tables that are SELECT expressions
@@ -279,7 +277,7 @@ impl<'a> Resolver<'a> {
             }
             Expression::Alias(alias) => {
                 let columns = self.get_source_columns_for_expression(&alias.this)?;
-                apply_alias_columns(columns, &alias.column_aliases)
+                aliased_columns(&alias.this, columns, &alias.column_aliases)
             }
             Expression::Unnest(unnest) => unnest_output_columns(unnest),
             Expression::Lateral(lateral) => lateral_output_columns(lateral),
@@ -309,14 +307,15 @@ impl<'a> Resolver<'a> {
             }
             Expression::Intersect(intersect) => self.get_named_selects(&intersect.left),
             Expression::Except(except) => self.get_named_selects(&except.left),
-            Expression::Subquery(subquery) => apply_alias_columns(
+            Expression::Subquery(subquery) => aliased_columns(
+                &subquery.this,
                 self.get_named_selects(&subquery.this),
                 &subquery.column_aliases,
             ),
             Expression::Values(values) => self.get_values_column_names(values),
             Expression::Alias(alias) => {
                 let columns = self.get_named_selects(&alias.this);
-                apply_alias_columns(columns, &alias.column_aliases)
+                aliased_columns(&alias.this, columns, &alias.column_aliases)
             }
             Expression::Paren(paren) => self.get_named_selects(&paren.this),
             _ => Vec::new(),
@@ -472,7 +471,8 @@ impl<'a> Resolver<'a> {
                 let table_name = crate::binding::schema_table_name(table);
                 self.schema.column_names(&table_name).unwrap_or_default()
             }
-            Expression::Subquery(subquery) => apply_alias_columns(
+            Expression::Subquery(subquery) => aliased_columns(
+                &subquery.this,
                 self.get_named_selects(&subquery.this),
                 &subquery.column_aliases,
             ),
@@ -486,7 +486,7 @@ impl<'a> Resolver<'a> {
             }
             Expression::Alias(alias) => {
                 let columns = self.get_source_output_columns(&alias.this);
-                apply_alias_columns(columns, &alias.column_aliases)
+                aliased_columns(&alias.this, columns, &alias.column_aliases)
             }
             Expression::Unnest(unnest) => unnest_output_columns(unnest),
             Expression::Lateral(lateral) => lateral_output_columns(lateral),
@@ -696,13 +696,39 @@ fn normalize_column_name(name: &str, dialect: Option<DialectType>) -> String {
     normalize_name(name, dialect, false, true)
 }
 
-fn apply_alias_columns(mut columns: Vec<String>, alias_columns: &[Identifier]) -> Vec<String> {
+pub(crate) fn apply_alias_columns(
+    mut columns: Vec<String>,
+    alias_columns: &[Identifier],
+) -> Vec<String> {
     for (idx, alias) in alias_columns.iter().enumerate() {
         if let Some(column) = columns.get_mut(idx) {
             *column = alias.name.clone();
         }
     }
     columns
+}
+
+/// The columns of a relation, renamed in order by its column alias list. The
+/// resolver gives a VALUES list default names in Snowflake and PostgreSQL
+/// only; elsewhere, a list that names each of its columns names them, and a
+/// shorter list leaves them unknown.
+fn aliased_columns(
+    relation: &Expression,
+    columns: Vec<String>,
+    aliases: &[Identifier],
+) -> Vec<String> {
+    match crate::scope::scope_query(relation) {
+        Expression::Values(values)
+            if columns.is_empty()
+                && values
+                    .expressions
+                    .first()
+                    .is_some_and(|row| row.expressions.len() == aliases.len()) =>
+        {
+            aliases.iter().map(|alias| alias.name.clone()).collect()
+        }
+        _ => apply_alias_columns(columns, aliases),
+    }
 }
 
 fn unnest_output_columns(unnest: &crate::expressions::UnnestFunc) -> Vec<String> {

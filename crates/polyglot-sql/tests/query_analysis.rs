@@ -549,6 +549,244 @@ fn analyze_query_constant_projections_through_sources_have_no_upstream() {
     }
 }
 
+/// Each projection's name, then each column use's context, followed by the
+/// `source.column` each of them reads, in lower case, with `?` after a
+/// reference that does not end, resolved, at a table.
+fn alias_list_facts(
+    dialect: DialectType,
+    sql: &str,
+    schema: Option<ValidationSchema>,
+) -> Vec<String> {
+    let options = AnalyzeQueryOptions {
+        dialect,
+        schema,
+        ..Default::default()
+    };
+    let analysis = analyze_query(sql, options).unwrap();
+    let read = |name: String, references: Vec<&polyglot_sql::ColumnReferenceFact>| {
+        let columns = references.iter().map(|r| {
+            let source = r.source_name.as_deref().unwrap_or_default();
+            let known =
+                r.source_kind == SourceKind::Table && r.confidence == ReferenceConfidence::Resolved;
+            format!("{source}.{}{}", r.column, if known { "" } else { "?" })
+        });
+        std::iter::once(name)
+            .chain(columns)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let projections = analysis.projections.iter().map(|projection| {
+        let name = projection.name.clone().unwrap_or_default();
+        read(name, projection.upstream.iter().collect())
+    });
+    let uses = analysis.column_uses.iter().map(|usage| {
+        let references = usage.references.iter().map(|r| &r.reference);
+        read(format!("{:?}", usage.context), references.collect())
+    });
+    projections.chain(uses).collect()
+}
+
+#[test]
+fn derived_table_column_aliases_name_their_columns() {
+    use DialectType::{DuckDB, PostgreSQL, Snowflake};
+
+    let schema: ValidationSchema = serde_json::from_value(json!({"tables": [
+        {"name":"s","columns":[{"name":"a","type":"INT"},{"name":"x","type":"INT"}]}
+    ]}))
+    .unwrap();
+    let all = [Snowflake, PostgreSQL, DuckDB];
+    for (dialects, sql, expected) in [
+        // A VALUES column holds constants, through a derived table's alias
+        // list, unqualified, in two pairs of parentheses, a CTE's list or as
+        // a branch of a set operation.
+        (
+            &all[..],
+            "SELECT s.a, d.dataset FROM s CROSS JOIN (VALUES ('Capacity'), ('Output')) AS d (dataset)",
+            &["a s.a", "dataset"][..],
+        ),
+        (
+            &all,
+            "SELECT a, m FROM s CROSS JOIN ((VALUES (1, 2))) AS d (m, k) WHERE k > a",
+            &["a s.a", "m", "filter s.a"],
+        ),
+        (&all, "WITH c (n) AS (VALUES (1), (2)) SELECT n FROM c", &["n"]),
+        (&all, "SELECT a FROM s UNION ALL VALUES (1)", &["a s.a"]),
+        // A list longer than the rows, which the engines reject, names no
+        // column of the list, as for a SELECT.
+        (
+            &all,
+            "SELECT d.c FROM (VALUES (1, 2)) AS d (a, b, c)",
+            &["c d.c?"],
+        ),
+        // An alias list renames a query's columns by position, whatever their
+        // names; a shorter list leaves the others with their names.
+        (
+            &all,
+            "SELECT d.m FROM (SELECT x AS n FROM s) AS d (m) WHERE d.m > 0",
+            &["m s.x", "filter s.x"],
+        ),
+        (
+            &all,
+            "SELECT d.k, d.m FROM (SELECT x AS n, a AS m FROM s) AS d (m, k)",
+            &["k s.a", "m s.x"],
+        ),
+        (
+            &all,
+            "SELECT d.m, d.q FROM (SELECT x AS p, a AS q FROM s) AS d (m)",
+            &["m s.x", "q s.a"],
+        ),
+        (
+            &all,
+            "SELECT d.m FROM ((SELECT x AS n FROM s)) AS d (m)",
+            &["m s.x"],
+        ),
+        (
+            &all,
+            "SELECT d.m FROM (SELECT x FROM s UNION ALL SELECT a FROM s) AS d (m)",
+            &["m s.x s.a"],
+        ),
+        (
+            &all,
+            "SELECT d.m FROM (SELECT * FROM s) AS d (m, n)",
+            &["m s.a"],
+        ),
+        // PIVOT and UNPIVOT read their input through the list, and a PIVOT's
+        // own list renames its outputs, those it passes through and groups
+        // by first. UNPIVOT drops the rows whose value is NULL, so its inputs
+        // filter.
+        (
+            &[Snowflake, DuckDB],
+            "SELECT * FROM (SELECT x AS n, a AS k FROM s) AS d (v, kk) PIVOT (SUM(v) FOR kk IN (1, 2)) AS p (one, two)",
+            &["one s.x s.a", "two s.x s.a"],
+        ),
+        (
+            &[Snowflake, DuckDB],
+            "SELECT * FROM (SELECT x AS n, a AS k, a AS g FROM s) AS d (v, kk) PIVOT (SUM(v) FOR kk IN (1, 2)) AS p (one)",
+            &["one s.a", "1 s.x s.a", "2 s.x s.a", "group s.a"],
+        ),
+        (
+            &[Snowflake, DuckDB],
+            "SELECT col, val FROM (SELECT x AS n, a AS k FROM s) AS d (v, kk) UNPIVOT (val FOR col IN (v, kk))",
+            &["col", "val s.x s.a", "filter s.x", "filter s.a"],
+        ),
+        // Snowflake folds `a` but not `"a"`, and a star writes a name as the
+        // list spells it.
+        (
+            &[Snowflake],
+            r#"SELECT d."a", d.a FROM (SELECT x AS p, a AS q FROM s) AS d (a, "a")"#,
+            &["a s.a", "a s.x"],
+        ),
+        (
+            &[Snowflake],
+            "SELECT * FROM (SELECT x AS n FROM s) AS d (m)",
+            &["m s.x"],
+        ),
+    ] {
+        for &dialect in dialects {
+            let actual = alias_list_facts(dialect, sql, Some(schema.clone()));
+            assert_eq!(actual, expected, "{dialect}: {sql}");
+        }
+    }
+    // Without a schema, the position of a star's columns is unknown; a CTE's
+    // column list, which qualification otherwise moves into its query, names
+    // a star's columns and a PIVOT's input too.
+    for (dialects, sql, expected) in [
+        (
+            &all[..],
+            "SELECT d.m FROM (SELECT * FROM s) AS d (m, n)",
+            &["m d.m?"][..],
+        ),
+        (
+            &[Snowflake],
+            "WITH c (m) AS (SELECT x AS n FROM s) SELECT * FROM c",
+            &["m s.x"],
+        ),
+        (
+            &[Snowflake, DuckDB],
+            "WITH c (v, kk) AS (SELECT x AS n, a AS k FROM s) SELECT one, two FROM c PIVOT (SUM(v) FOR kk IN (1, 2)) AS p (one, two)",
+            &["one s.x s.a", "two s.x s.a"],
+        ),
+    ] {
+        for &dialect in dialects {
+            let actual = alias_list_facts(dialect, sql, None);
+            assert_eq!(actual, expected, "{dialect}: {sql}");
+        }
+    }
+    // A VALUES column computed by a query is not a constant.
+    let sql = "SELECT d.m FROM (VALUES ((SELECT max(x) FROM s))) AS d (m)";
+    for dialect in [PostgreSQL, DuckDB] {
+        let actual = alias_list_facts(dialect, sql, Some(schema.clone()));
+        assert_ne!(actual, ["m"], "{dialect}: {sql}");
+    }
+    // A shorter list over VALUES renames its first columns and keeps the
+    // others, with their default names where the resolver models them.
+    let sql = "SELECT * FROM (VALUES (1, 2)) AS d (x)";
+    for dialect in all {
+        let facts = alias_list_facts(dialect, sql, Some(schema.clone()));
+        let names: Vec<_> = facts.iter().map(|fact| fact.split(' ').next()).collect();
+        if dialect == DuckDB {
+            assert_ne!(names, [Some("x")], "{dialect}: {sql}");
+        } else {
+            assert_eq!(names, [Some("x"), Some("column2")], "{dialect}: {sql}");
+        }
+    }
+}
+
+#[test]
+fn derived_table_column_aliases_name_lineage_nodes() {
+    use polyglot_sql::lineage::{lineage, lineage_at};
+    let dialect = DialectType::DuckDB;
+    let parse = |sql: &str| polyglot_sql::parse(sql, dialect).unwrap().remove(0);
+    // A renamed column's node takes the outer name, a PIVOT's inputs too.
+    for (sql, column, expected) in [
+        (
+            "SELECT d.m FROM (SELECT x AS n FROM s) AS d (m)",
+            "m",
+            &["m", "m", "s.x"][..],
+        ),
+        (
+            "SELECT d.n FROM (SELECT x AS n FROM s) AS d",
+            "n",
+            &["n", "n", "s.x"],
+        ),
+        (
+            "SELECT * FROM (SELECT x AS n, a AS k FROM s) AS d (v, kk) PIVOT (SUM(v) FOR kk IN (1, 2))",
+            "1",
+            &["1", "1", "v", "s.x", "kk", "s.a"],
+        ),
+    ] {
+        let node = lineage(column, &parse(sql), Some(dialect), false).unwrap();
+        let names: Vec<_> = node.walk().map(|node| node.name.clone()).collect();
+        assert_eq!(names, expected, "{sql}");
+    }
+    // A VALUES column's node holds its values, through an alias list or at
+    // an ordinal of a bare VALUES query; past the list's width there is none.
+    let sql = "SELECT d.n FROM (VALUES ('Capacity', 1), ('Output', 2)) AS d (dataset, n)";
+    let values = lineage("n", &parse(sql), Some(dialect), false)
+        .unwrap()
+        .downstream
+        .remove(0);
+    assert_eq!(values.name, "n", "{sql}");
+    let generated = polyglot_sql::generate(&values.expression, dialect).unwrap();
+    assert_eq!(generated, "(1, 2)", "{sql}");
+    let sql = "VALUES ('Capacity', 1), ('Output', 2)";
+    let node = lineage_at(1, &parse(sql), Some(dialect), false).unwrap();
+    let generated = polyglot_sql::generate(&node.expression, dialect).unwrap();
+    assert_eq!(generated, "(1, 2)", "{sql}");
+    let error = lineage_at(2, &parse(sql), Some(dialect), false).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            polyglot_sql::Error::ColumnResolution {
+                reason: polyglot_sql::ColumnResolutionReason::NotFound,
+                ..
+            }
+        ),
+        "{sql}: {error}"
+    );
+}
+
 #[test]
 fn analyze_query_set_operation_consumers_and_parameters_454() {
     let mut failures = Vec::new();
