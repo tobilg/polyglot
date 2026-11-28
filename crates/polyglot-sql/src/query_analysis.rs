@@ -78,6 +78,9 @@ pub enum ColumnUseContext {
     SetOperationFilter,
     /// A relation-valued function argument that determines which rows are produced.
     TableFunctionInput,
+    /// A key of `DISTINCT`, which keeps one row for each of its values: each
+    /// expression of `DISTINCT ON`, or else each projection that reads a column.
+    Distinct,
 }
 
 /// One resolved dependency of an original column occurrence. Several terminal
