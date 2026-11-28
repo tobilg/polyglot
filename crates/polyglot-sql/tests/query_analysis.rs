@@ -2998,6 +2998,127 @@ fn analyze_query_propagates_schema_type_through_anonymous_derived_table() {
     }
 }
 
+/// Each projection's name, then each column use's context, followed by the
+/// `table.column` each of them reads, in lower case, every one resolved.
+fn unaliased_table_facts(
+    dialect: DialectType,
+    sql: &str,
+    schema: Option<ValidationSchema>,
+) -> Vec<String> {
+    let options = AnalyzeQueryOptions {
+        dialect,
+        schema,
+        ..Default::default()
+    };
+    let analysis = analyze_query(sql, options).unwrap();
+    let read = |name: String, references: Vec<&polyglot_sql::ColumnReferenceFact>| {
+        let columns = references.iter().map(|r| {
+            assert_eq!(r.confidence, ReferenceConfidence::Resolved, "{sql}");
+            format!("{}.{}", r.table.as_deref().unwrap_or_default(), r.column)
+        });
+        std::iter::once(name)
+            .chain(columns)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let projections = analysis.projections.iter().map(|projection| {
+        let name = projection.name.clone().unwrap_or_default();
+        read(name, projection.upstream.iter().collect())
+    });
+    let uses = analysis.column_uses.iter().map(|usage| {
+        let references = usage.references.iter().map(|r| &r.reference);
+        read(format!("{:?}", usage.context), references.collect())
+    });
+    projections.chain(uses).collect()
+}
+
+#[test]
+fn unaliased_derived_tables_resolve_with_or_without_a_schema() {
+    use DialectType::{DuckDB, PostgreSQL, Snowflake};
+
+    let schema: ValidationSchema = serde_json::from_value(json!({"tables": [
+        {"name":"s","columns":[{"name":"asset_id","type":"INT"},{"name":"x","type":"INT"}]}
+    ]}))
+    .unwrap();
+    for dialect in [Snowflake, DuckDB, PostgreSQL] {
+        for schema in [Some(schema.clone()), None] {
+            for (sql, expected) in [
+                (
+                    "SELECT asset_id, SUM(x) AS total FROM (SELECT asset_id, x FROM s) GROUP BY asset_id",
+                    &["asset_id s.asset_id", "total s.x", "group s.asset_id"][..],
+                ),
+                (
+                    "SELECT asset_id FROM ((SELECT asset_id, x FROM s)) WHERE x > 0 ORDER BY asset_id",
+                    &["asset_id s.asset_id", "filter s.x", "order s.asset_id"],
+                ),
+                (
+                    "SELECT asset_id FROM (SELECT asset_id, x FROM (SELECT asset_id, x FROM s)) WHERE x > 0",
+                    &["asset_id s.asset_id", "filter s.x"],
+                ),
+                (
+                    "SELECT asset_id FROM s WHERE x IN (SELECT x FROM (SELECT x FROM s))",
+                    &["asset_id s.asset_id", "filter s.x s.x"],
+                ),
+                (
+                    "SELECT asset_id, (SELECT MAX(x) FROM (SELECT x FROM s)) AS m FROM s",
+                    &["asset_id s.asset_id", "m s.x"],
+                ),
+                (
+                    "WITH c AS (SELECT asset_id FROM (SELECT asset_id, x FROM s) WHERE x > 0) SELECT asset_id FROM c",
+                    &["asset_id s.asset_id", "filter s.x"],
+                ),
+                // A name in use in an outer query is skipped too.
+                (
+                    "SELECT x FROM s AS _0 WHERE x IN (SELECT k FROM (SELECT asset_id AS k FROM s) WHERE k = _0.asset_id)",
+                    &["x s.x", "filter s.x s.asset_id", "filter s.asset_id s.asset_id"],
+                ),
+            ] {
+                let with_schema = schema.is_some();
+                let actual = unaliased_table_facts(dialect, sql, schema.clone());
+                assert_eq!(actual, expected, "{dialect}, schema {with_schema}: {sql}");
+            }
+        }
+    }
+    // Each derived table of a JOIN or a comma join is named, apart from the
+    // others and from a name in use. Without a schema, a column over two
+    // sources stays unknown, as it does when they have aliases.
+    let join = ["x s.x", "k s.asset_id", "join s.asset_id s.asset_id"];
+    for (sql, expected) in [
+        (
+            "SELECT t.x, k FROM s AS t JOIN (SELECT asset_id AS k FROM s) ON t.asset_id = k",
+            &join[..],
+        ),
+        (
+            "SELECT _0.x, k FROM s AS _0 JOIN (SELECT asset_id AS k FROM s) ON _0.asset_id = k",
+            &join,
+        ),
+        (
+            "SELECT t.x, k FROM s AS t, (SELECT asset_id AS k FROM s) WHERE t.asset_id = k",
+            &["x s.x", "k s.asset_id", "filter s.asset_id s.asset_id"],
+        ),
+        (
+            "SELECT a, b FROM (SELECT asset_id AS a FROM s) CROSS JOIN (SELECT x AS b FROM s)",
+            &["a s.asset_id", "b s.x"],
+        ),
+    ] {
+        let actual = unaliased_table_facts(DuckDB, sql, Some(schema.clone()));
+        assert_eq!(actual, expected, "{sql}");
+    }
+    // CTE facts keep the query as written.
+    let sql = "WITH c AS (SELECT * FROM (SELECT asset_id FROM s)) SELECT asset_id FROM c";
+    let options = AnalyzeQueryOptions {
+        dialect: DuckDB,
+        schema: Some(schema),
+        ..Default::default()
+    };
+    let analysis = analyze_query(sql, options).unwrap();
+    assert_eq!(
+        analysis.cte_facts[0].body_sql,
+        "SELECT * FROM (SELECT asset_id FROM s)"
+    );
+}
+
 #[test]
 fn analyze_query_preserves_precise_schema_type_hints() {
     let analysis = analyze_query(

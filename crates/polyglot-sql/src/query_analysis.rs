@@ -274,6 +274,9 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
     expression = effective_query(expression);
     ensure_query(&expression)?;
     expression = crate::binding::bind_lambdas(expression, options.dialect);
+    // CTE facts report the query as written, before derived tables are named.
+    let cte_facts = top_level_cte_facts(&expression, options.dialect, options.complexity_guard)?;
+    expression = name_derived_tables(expression, options.dialect);
     let original_expression = expression.clone();
 
     // Lineage carries column names across scopes as strings. Fold each input
@@ -314,11 +317,6 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         .as_ref()
         .map(|schema| analysis_mapping_schema(schema, options.dialect));
     let schema_info = options.schema.as_ref().map(AnalysisSchemaInfo::from_schema);
-    let cte_facts = top_level_cte_facts(
-        &original_expression,
-        options.dialect,
-        options.complexity_guard,
-    )?;
     if let Some(schema) = mapping_schema.as_ref() {
         use crate::optimizer::qualify_columns::QualifyColumnsError;
         expression = match qualify_schema_aware_expression(
@@ -409,6 +407,40 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
             options.complexity_guard,
         ),
     })
+}
+
+/// Name each unaliased derived table of a FROM or a JOIN, in any query of the
+/// tree, with names of qualification's form, `_0`, `_1`, ..., skipping the
+/// names in use. The scope registers such a table under the empty name, so
+/// without this the query as written, its qualified form and the lineage
+/// disagree.
+fn name_derived_tables(expression: Expression, dialect: DialectType) -> Expression {
+    use crate::optimizer::normalize_identifiers::get_normalization_strategy;
+    let strategy = get_normalization_strategy(Some(dialect));
+    let next = crate::optimizer::qualify_tables::unused_aliases(&expression, "_", strategy);
+    let next = RefCell::new(next);
+    crate::traversal::transform_all(expression, &|mut expression| {
+        if let Expression::Select(select) = &mut expression {
+            let from = select
+                .from
+                .iter_mut()
+                .flat_map(|from| &mut from.expressions);
+            let joins = select.joins.iter_mut().map(|join| &mut join.this);
+            for mut relation in from.chain(joins) {
+                while let Expression::Paren(paren) = relation {
+                    relation = &mut paren.this;
+                }
+                if let Expression::Subquery(subquery) = relation {
+                    if subquery.alias.is_none() {
+                        subquery.alias = Some(Identifier::new((next.borrow_mut())()));
+                        subquery.alias_explicit_as = true;
+                    }
+                }
+            }
+        }
+        Ok(expression)
+    })
+    .expect("naming derived tables returns no error")
 }
 
 fn analysis_mapping_schema(schema: &ValidationSchema, dialect: DialectType) -> MappingSchema {
