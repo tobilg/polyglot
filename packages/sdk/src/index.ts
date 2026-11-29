@@ -351,7 +351,8 @@ export type ColumnUseContext =
   | 'order'
   | 'aggregate_order'
   | 'set_operation_filter'
-  | 'table_function_input';
+  | 'table_function_input'
+  | 'distinct';
 
 export interface ColumnUseReferenceFact extends ColumnReferenceFact {
   /** Original occurrence, not the upstream column definition. */

@@ -108,8 +108,19 @@ impl<'schema> Collector<'schema> {
                 .as_ref()
                 .is_some_and(|group| group.all == Some(true) && group.expressions.is_empty())
             {
-                self.implicit_groups(select, prepared, &frame, ancestors);
+                self.projection_keys(
+                    (
+                        ColumnUseContext::Group,
+                        "group_by.all",
+                        crate::scope::implicit_group_key,
+                    ),
+                    select,
+                    prepared,
+                    &frame,
+                    ancestors,
+                );
             }
+            self.distinct_keys(select, prepared, &frame, ancestors);
         }
 
         let ctes: Vec<&Scope> = prepared
@@ -268,7 +279,7 @@ impl<'schema> Collector<'schema> {
                     } else {
                         frame
                     };
-                let references = self.references(child, context, owner, ancestors);
+                let references = self.references(child, context, owner, ancestors, usize::MAX);
                 self.facts.push(ColumnUseFact {
                     context,
                     scope_path: frame.path.clone(),
@@ -288,12 +299,15 @@ impl<'schema> Collector<'schema> {
             .unwrap_or_default()
     }
 
+    /// `outputs` is how many leading outputs a bare name may stand for: all
+    /// of them in a clause, those before it in a projection.
     fn references(
         &self,
         expression: &Expression,
         context: ColumnUseContext,
         frame: &Frame<'_, 'schema>,
         ancestors: &[&Frame<'_, 'schema>],
+        outputs: usize,
     ) -> Vec<ColumnUseReferenceFact> {
         if context == ColumnUseContext::SetOperationFilter
             && projection_is_star(unwrap_projection_alias(expression))
@@ -353,7 +367,7 @@ impl<'schema> Collector<'schema> {
             }
             if let Expression::Column(column) = node {
                 if column.name.name != "*" {
-                    references.extend(self.column(column, context, frame, ancestors));
+                    references.extend(self.column(column, context, frame, ancestors, outputs));
                 }
             } else {
                 pending.extend(node.children().into_iter().rev());
@@ -384,6 +398,7 @@ impl<'schema> Collector<'schema> {
         context: ColumnUseContext,
         frame: &Frame<'_, 'schema>,
         ancestors: &[&Frame<'_, 'schema>],
+        outputs: usize,
     ) -> Vec<ColumnUseReferenceFact> {
         let mut folded;
         let column = if self.dialect == DialectType::Snowflake && !column.name.quoted {
@@ -422,7 +437,7 @@ impl<'schema> Collector<'schema> {
                 .is_ok()
                     && !matches!(normalized, Expression::Column(_))
                 {
-                    return self.references(&normalized, context, frame, ancestors);
+                    return self.references(&normalized, context, frame, ancestors, outputs);
                 }
             }
         }
@@ -438,6 +453,7 @@ impl<'schema> Collector<'schema> {
             let aliases = frame.lineage.output_names();
             let ordinals: Vec<_> = aliases
                 .iter()
+                .take(outputs)
                 .enumerate()
                 .filter(|(_, name)| self.same(name, &column.name.name))
                 .map(|(index, _)| index)
@@ -612,7 +628,7 @@ impl<'schema> Collector<'schema> {
                         _ => argument,
                     };
                     let context = ColumnUseContext::TableFunctionInput;
-                    let references = self.references(value, context, &owner, ancestors);
+                    let references = self.references(value, context, &owner, ancestors, usize::MAX);
                     if !references.is_empty() {
                         self.facts.push(ColumnUseFact {
                             context,
@@ -698,8 +714,13 @@ impl<'schema> Collector<'schema> {
         }
     }
 
-    fn implicit_groups(
+    /// `GROUP BY ALL` and a plain `DISTINCT` take their keys from the
+    /// projections, read as `GROUP BY` reads its own, but a projection may
+    /// name only the outputs before it. The clause gives its context, the path
+    /// of its keys when a star is expanded, and which projections are keys.
+    fn projection_keys(
         &mut self,
+        (context, all_path, is_key): (ColumnUseContext, &str, fn(&Expression) -> bool),
         select: &crate::expressions::Select,
         prepared: &Scope,
         frame: &Frame<'_, 'schema>,
@@ -717,7 +738,7 @@ impl<'schema> Collector<'schema> {
         };
         for (index, projection) in projections.iter().enumerate() {
             let key = unwrap_projection_alias(projection);
-            if !crate::scope::implicit_group_key(key) {
+            if !is_key(key) {
                 continue;
             }
             let references = if projection_is_star(key) {
@@ -728,17 +749,55 @@ impl<'schema> Collector<'schema> {
                 column.table = projection_star_table(key).map(Identifier::new);
                 vec![unresolved(&column, ReferenceConfidence::Unknown)]
             } else {
-                self.references(key, ColumnUseContext::Group, frame, ancestors)
+                self.references(key, ColumnUseContext::Group, frame, ancestors, index)
             };
             if !references.is_empty() {
                 self.facts.push(ColumnUseFact {
-                    context: ColumnUseContext::Group,
+                    context,
                     scope_path: frame.path.clone(),
                     expression_path: if has_star {
-                        "group_by.all".to_string()
+                        all_path.to_string()
                     } else {
                         format!("expressions[{index}]")
                     },
+                    expression_sql: self.sql(key),
+                    span: expression_span(key),
+                    references,
+                });
+            }
+        }
+    }
+
+    /// `DISTINCT ON` reads its keys as PostgreSQL and DuckDB do: an ordinal or
+    /// a bare output name stands for a projection, as in `ORDER BY`, but a name
+    /// within an expression is an input column first, as in `GROUP BY`.
+    fn distinct_keys(
+        &mut self,
+        select: &crate::expressions::Select,
+        prepared: &Scope,
+        frame: &Frame<'_, 'schema>,
+        ancestors: &[&Frame<'_, 'schema>],
+    ) {
+        let Some(keys) = &select.distinct_on else {
+            if select.distinct {
+                // A literal reads no column, and a number would read as an ordinal.
+                let is_key: fn(&Expression) -> bool = |key| !matches!(key, Expression::Literal(_));
+                let clause = (ColumnUseContext::Distinct, "distinct", is_key);
+                self.projection_keys(clause, select, prepared, frame, ancestors);
+            }
+            return;
+        };
+        for (index, key) in keys.iter().enumerate() {
+            let reading = match key {
+                Expression::Column(_) => ColumnUseContext::Order,
+                _ => ColumnUseContext::Group,
+            };
+            let references = self.references(key, reading, frame, ancestors, usize::MAX);
+            if !references.is_empty() {
+                self.facts.push(ColumnUseFact {
+                    context: ColumnUseContext::Distinct,
+                    scope_path: frame.path.clone(),
+                    expression_path: format!("distinct_on[{index}]"),
                     expression_sql: self.sql(key),
                     span: expression_span(key),
                     references,
@@ -815,8 +874,13 @@ impl<'schema> Collector<'schema> {
                         };
                         column.span = key.span;
                         column.name.span = key.span;
-                        let mut uses =
-                            self.column(&column, ColumnUseContext::Join, frame, ancestors);
+                        let mut uses = self.column(
+                            &column,
+                            ColumnUseContext::Join,
+                            frame,
+                            ancestors,
+                            usize::MAX,
+                        );
                         for usage in &mut uses {
                             usage.reference.unqualified = true;
                         }

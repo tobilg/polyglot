@@ -134,8 +134,20 @@ pub fn qualify_tables(expression: Expression, options: &QualifyTablesOptions) ->
     } else {
         &options.alias_prefix
     };
+    let mut next_alias = unused_aliases(&expression, alias_prefix, strategy);
+
+    qualify_tables_inner(expression, options, strategy, &mut next_alias)
+}
+
+/// Generate the aliases `<prefix>0`, `<prefix>1`, ..., skipping every source
+/// name of the expression's scopes.
+pub(crate) fn unused_aliases(
+    expression: &Expression,
+    prefix: &str,
+    strategy: NormalizationStrategy,
+) -> impl FnMut() -> String {
     let mut reserved_aliases = HashSet::new();
-    for_each_scope(&expression, |scope| {
+    for_each_scope(expression, |scope| {
         reserved_aliases.extend(
             scope
                 .sources
@@ -144,16 +156,14 @@ pub fn qualify_tables(expression: Expression, options: &QualifyTablesOptions) ->
                 .map(|name| normalize_identifier(Identifier::new(name.clone()), strategy).name),
         );
     });
-    let mut alias_sequence = name_sequence(alias_prefix);
-    let mut next_alias = || loop {
+    let mut alias_sequence = name_sequence(prefix);
+    move || loop {
         let candidate = alias_sequence();
         let normalized = normalize_identifier(Identifier::new(candidate.clone()), strategy).name;
         if reserved_aliases.insert(normalized) {
             return candidate;
         }
-    };
-
-    qualify_tables_inner(expression, options, strategy, &mut next_alias)
+    }
 }
 
 fn qualify_tables_inner(
