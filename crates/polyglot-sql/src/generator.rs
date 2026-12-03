@@ -27632,13 +27632,9 @@ impl Generator {
                 self.write(")");
             }
         } else {
-            // DuckDB: IN without parentheses for single expression that is NOT a literal
+            // DuckDB: IN without parentheses only when the source had none
             // (array/list membership like 'red' IN tbl.flags)
             // ClickHouse: IN without parentheses for single non-array expressions
-            let is_duckdb = matches!(
-                self.config.dialect,
-                Some(crate::dialects::DialectType::DuckDB)
-            );
             let is_clickhouse = matches!(
                 self.config.dialect,
                 Some(crate::dialects::DialectType::ClickHouse)
@@ -27664,14 +27660,10 @@ impl Generator {
                     self.write(")");
                 }
             } else {
-                let is_bare_ref = single_expr
-                    && matches!(
-                        &in_expr.expressions[0],
-                        Expression::Column(_) | Expression::Identifier(_) | Expression::Dot(_)
-                    );
-                if (is_duckdb && is_bare_ref) || (in_expr.is_field && single_expr) {
+                // A one-item list written with parentheses keeps them: DuckDB reads
+                // `x IN col` as list/string containment, not as `x IN (col)`.
+                if in_expr.is_field && single_expr {
                     // Bare field reference (no parens in source): IN identifier
-                    // Also DuckDB: IN without parentheses for array/list membership
                     self.write_space();
                     self.generate_expression(&in_expr.expressions[0])?;
                 } else {
