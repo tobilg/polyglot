@@ -254,6 +254,17 @@ fn build_nested_unary_function_sql(depth: usize, name: &str) -> String {
 const CLICKHOUSE_DEEP_TUPLE_SQL: &str = "SELECT * FROM ( SELECT 1 AS a GROUP BY GROUPING SETS ((tuple(toUInt128(67)))) UNION ALL SELECT materialize(2) ) WHERE a ORDER BY (75, ((tuple(((67, (67, (tuple((tuple(toLowCardinality(toLowCardinality(1))), 1)), toNullable(1))), (tuple(toUInt256(1)), 1)), 1)), 1), 1), toNullable(1)) ASC";
 
 #[test]
+fn transpile_preserves_nested_ctes() {
+    let mut sql = "SELECT 1".to_owned();
+    for level in 0..96 {
+        sql = format!("WITH q{level} AS ({sql}) SELECT * FROM q{level}");
+    }
+    let generated = polyglot_sql::transpile(&sql, DialectType::Snowflake, DialectType::StarRocks)
+        .expect("nested CTEs should transpile");
+    assert_eq!(generated, [sql]);
+}
+
+#[test]
 fn transform_handles_deep_subquery_chain_without_large_stack() {
     let expr = build_deep_subquery_chain(2_000);
     let transformed =

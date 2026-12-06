@@ -100,6 +100,31 @@ impl<'schema> Collector<'schema> {
         let query = scope_query(&original.expression);
         self.scan(query, "", &frame, ancestors, filter_branch, true);
         if let Expression::Select(select) = query {
+            if let Some(keys) = &select.distinct_on {
+                for (index, key) in keys.iter().enumerate() {
+                    // DISTINCT ON accepts the same output aliases and ordinals as ORDER BY.
+                    let references =
+                        self.references(key, ColumnUseContext::Order, &frame, ancestors);
+                    if !references.is_empty() {
+                        self.facts.push(ColumnUseFact {
+                            context: ColumnUseContext::Distinct,
+                            scope_path: frame.path.clone(),
+                            expression_path: format!("distinct_on[{index}]"),
+                            expression_sql: self.sql(key),
+                            span: expression_span(key),
+                            references,
+                        });
+                    }
+                }
+            } else if select.distinct {
+                self.projection_keys(
+                    select,
+                    prepared,
+                    &frame,
+                    ancestors,
+                    ColumnUseContext::Distinct,
+                );
+            }
             self.table_function_inputs(select, &frame, ancestors);
             self.implicit_joins(select, path, &frame, ancestors);
             self.pivot_column_uses(prepared, &frame);
@@ -108,7 +133,7 @@ impl<'schema> Collector<'schema> {
                 .as_ref()
                 .is_some_and(|group| group.all == Some(true) && group.expressions.is_empty())
             {
-                self.implicit_groups(select, prepared, &frame, ancestors);
+                self.projection_keys(select, prepared, &frame, ancestors, ColumnUseContext::Group);
             }
         }
 
@@ -332,8 +357,8 @@ impl<'schema> Collector<'schema> {
             }
         }
         let mut references = Vec::new();
-        let mut pending = vec![expression];
-        while let Some(node) = pending.pop() {
+        let mut pending = vec![(expression, 1)];
+        while let Some((node, width)) = pending.pop() {
             // EXISTS does not consume the subquery's projected values. Its
             // predicates are collected independently in the child scope.
             if matches!(node, Expression::Exists(_)) {
@@ -345,18 +370,27 @@ impl<'schema> Collector<'schema> {
                     .iter()
                     .position(|query| scope_query(query) == scope_query(node))
                 {
-                    if let Ok(lineage) = frame.lineage.subquery_output(index) {
-                        references.extend(self.lineage_references(&lineage, None, false));
+                    for ordinal in 0..width {
+                        if let Ok(lineage) = frame.lineage.subquery_output(index, ordinal) {
+                            references.extend(self.lineage_references(&lineage, None, false));
+                        }
                     }
                 }
                 continue;
+            }
+            if let Expression::In(predicate) = node {
+                if let Some(query) = &predicate.query {
+                    pending.push((query, crate::scope::row_constructor_width(&predicate.this).unwrap_or(1)));
+                    pending.push((&predicate.this, 1));
+                    continue;
+                }
             }
             if let Expression::Column(column) = node {
                 if column.name.name != "*" {
                     references.extend(self.column(column, context, frame, ancestors));
                 }
             } else {
-                pending.extend(node.children().into_iter().rev());
+                pending.extend(node.children().into_iter().rev().map(|child| (child, 1)));
             }
         }
         for usage in &mut references {
@@ -457,11 +491,9 @@ impl<'schema> Collector<'schema> {
         for owner in std::iter::once(frame).chain(ancestors.iter().copied()) {
             let mut resolver = Resolver::new(&owner.selected, self.schema, false);
             if let Some(qualifier) = &column.table {
-                let Some(source) = owner
-                    .selected
-                    .sources
-                    .keys()
-                    .find(|name| self.same(name, &qualifier.name))
+                let Some(source) = crate::scope::qualified_source_name(
+                    &owner.selected, qualifier, Some(self.dialect)
+                )
                 else {
                     continue;
                 };
@@ -698,12 +730,13 @@ impl<'schema> Collector<'schema> {
         }
     }
 
-    fn implicit_groups(
+    fn projection_keys(
         &mut self,
         select: &crate::expressions::Select,
         prepared: &Scope,
         frame: &Frame<'_, 'schema>,
         ancestors: &[&Frame<'_, 'schema>],
+        context: ColumnUseContext,
     ) {
         // Qualification expands stars with their modifiers and USING columns.
         // For ordinary projections retain the spelling and spans from the SQL.
@@ -717,7 +750,7 @@ impl<'schema> Collector<'schema> {
         };
         for (index, projection) in projections.iter().enumerate() {
             let key = unwrap_projection_alias(projection);
-            if !crate::scope::implicit_group_key(key) {
+            if context == ColumnUseContext::Group && !crate::scope::implicit_group_key(key) {
                 continue;
             }
             let references = if projection_is_star(key) {
@@ -728,14 +761,19 @@ impl<'schema> Collector<'schema> {
                 column.table = projection_star_table(key).map(Identifier::new);
                 vec![unresolved(&column, ReferenceConfidence::Unknown)]
             } else {
-                self.references(key, ColumnUseContext::Group, frame, ancestors)
+                self.references(key, context, frame, ancestors)
             };
             if !references.is_empty() {
                 self.facts.push(ColumnUseFact {
-                    context: ColumnUseContext::Group,
+                    context,
                     scope_path: frame.path.clone(),
                     expression_path: if has_star {
-                        "group_by.all".to_string()
+                        if context == ColumnUseContext::Group {
+                            "group_by.all"
+                        } else {
+                            "distinct"
+                        }
+                        .to_string()
                     } else {
                         format!("expressions[{index}]")
                     },

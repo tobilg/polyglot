@@ -2,7 +2,7 @@ package polyglot
 
 import "encoding/json"
 
-const sdkVersion = "0.14.4"
+const sdkVersion = "0.14.5"
 
 func Version() string {
 	return sdkVersion
@@ -278,6 +278,7 @@ type ColumnUseContext string
 const (
 	ColumnUseJoin               ColumnUseContext = "join"
 	ColumnUseFilter             ColumnUseContext = "filter"
+	ColumnUseDistinct           ColumnUseContext = "distinct"
 	ColumnUseGroup              ColumnUseContext = "group"
 	ColumnUseHaving             ColumnUseContext = "having"
 	ColumnUseQualify            ColumnUseContext = "qualify"

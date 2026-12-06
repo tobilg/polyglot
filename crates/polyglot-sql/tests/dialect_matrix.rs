@@ -2436,6 +2436,62 @@ mod tsql_fabric_regressions {
     use polyglot_sql::builder::{cast, col};
     use polyglot_sql::expressions::{Expression, Grouping};
 
+    #[test]
+    fn tsql_prefix_alias_is_part_of_the_parsed_projection() {
+        for dialect in [DialectType::TSQL, DialectType::Fabric] {
+            let Expression::Select(select) = polyglot_sql::parse_one(
+                "SELECT total = a + 1, [grand total] = b, @v = c FROM t WHERE a = b", dialect,
+            ).unwrap() else { panic!("expected SELECT") };
+            assert!(matches!(&select.expressions[0], Expression::Alias(alias)
+                if alias.alias.name == "total" && matches!(alias.this, Expression::Add(_))));
+            assert!(matches!(&select.expressions[1], Expression::Alias(alias)
+                if alias.alias.name == "grand total" && alias.alias.quoted));
+            assert!(!matches!(&select.expressions[2], Expression::Alias(_)));
+            assert!(matches!(select.where_clause.unwrap().this, Expression::Eq(_)));
+        }
+    }
+
+    #[test]
+    fn tsql_optional_dml_keywords_and_constraint_state_round_trip() {
+        let dialect = Dialect::get(DialectType::TSQL);
+        for (sql, expected) in [
+            ("INSERT t (k, a) SELECT k, x FROM u", "INSERT INTO t (k, a) SELECT k, x FROM u"),
+            ("DELETE FROM t FROM t JOIN u ON t.k = u.k", "DELETE t FROM t JOIN u ON t.k = u.k"),
+            ("ALTER TABLE t NOCHECK CONSTRAINT ck_a", "ALTER TABLE t NOCHECK CONSTRAINT ck_a"),
+            ("ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck_a, [ck b]", "ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck_a, [ck b]"),
+            ("ALTER TABLE t CHECK CONSTRAINT ALL", "ALTER TABLE t CHECK CONSTRAINT ALL"),
+        ] {
+            let ast = polyglot_sql::parse_one(sql, DialectType::TSQL).unwrap();
+            let rendered = dialect.generate(&ast).unwrap();
+            assert_eq!(rendered, expected, "{sql}");
+            assert!(polyglot_sql::parse_one(&rendered, DialectType::TSQL).is_ok());
+        }
+    }
+
+    #[test]
+    fn tsql_create_table_storage_and_column_options_round_trip() {
+        let dialect = Dialect::get(DialectType::TSQL);
+        for (definition, required) in [
+            ("(a int, index ix_a nonclustered (a))", vec!["INDEX IX_A NONCLUSTERED (A)"]),
+            ("(a int index ix_a nonclustered)", vec!["INDEX IX_A NONCLUSTERED"]),
+            ("(a int not null, constraint pk primary key nonclustered hash (a) with (bucket_count = 8)) with (memory_optimized = on)", vec!["PRIMARY KEY NONCLUSTERED HASH", "BUCKET_COUNT", "MEMORY_OPTIMIZED"]),
+            ("(a varchar(10) masked with (function = 'default()'))", vec!["MASKED WITH (FUNCTION = 'DEFAULT()')"]),
+            ("(a varchar(10) collate Latin1_General_BIN2 encrypted with (column_encryption_key = k1, encryption_type = deterministic, algorithm = 'AEAD_AES_256_CBC_HMAC_SHA_256'))", vec!["COLLATE LATIN1_GENERAL_BIN2 ENCRYPTED WITH", "COLUMN_ENCRYPTION_KEY = K1", "ENCRYPTION_TYPE = DETERMINISTIC", "ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256'"]),
+            ("(a int, b varchar(max)) on [primary] textimage_on [primary]", vec!["ON [PRIMARY] TEXTIMAGE_ON [PRIMARY]"]),
+            ("(id uniqueidentifier rowguidcol not null)", vec!["ROWGUIDCOL NOT NULL"]),
+        ] {
+            let sql = format!("CREATE TABLE t {definition}");
+            let ast = polyglot_sql::parse_one(&sql, DialectType::TSQL)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let rendered = dialect.generate(&ast).unwrap();
+            for clause in required {
+                assert!(rendered.to_ascii_uppercase().contains(clause), "{clause}: {rendered}");
+            }
+            let reparsed = polyglot_sql::parse_one(&rendered, DialectType::TSQL).unwrap();
+            assert_eq!(dialect.generate(&reparsed).unwrap(), rendered);
+        }
+    }
+
     fn pg_to_target(sql: &str, target: DialectType) -> String {
         Dialect::get(DialectType::PostgreSQL)
             .transpile_with(sql, target, TranspileOptions::strict())
@@ -7203,5 +7259,98 @@ mod explain_statements {
         assert_eq!(node.options[0].kind, ExplainOptionKind::Analyze);
         assert_eq!(node.options[0].boolean_value(), Some(false));
         assert_eq!(node.execution_mode(), ExplainExecution::Executes);
+    }
+}
+
+#[test]
+fn create_table_options_issue_580() {
+    use DialectType::*;
+    for (dialect, sql, expected) in [
+        (Snowflake, "CREATE TABLE t (a INT) CLUSTER BY (a) COMMENT = 'x'", "COMMENT"),
+        (Snowflake, "CREATE TABLE t (a VARCHAR WITH MASKING POLICY p USING (a))", "MASKING POLICY p USING (a)"),
+        (PostgreSQL, "CREATE TABLE t (a INT) WITH (fillfactor = 70) TABLESPACE ts", "TABLESPACE ts"),
+        (PostgreSQL, "CREATE TEMP TABLE t (a INT) ON COMMIT DROP TABLESPACE ts", "ON COMMIT DROP TABLESPACE ts"),
+        (Redshift, "CREATE TABLE t (a INT, b INT) INTERLEAVED SORTKEY (a, b)", "INTERLEAVED SORTKEY"),
+        (Databricks, "CREATE TABLE t (a INT, b STRING) USING DELTA PARTITIONED BY (a) TBLPROPERTIES ('x' = 'y') COMMENT 'z'", "COMMENT 'z'"),
+    ] {
+        let generated = transpile(sql, dialect, dialect);
+        assert!(generated.contains(expected), "{generated}");
+        assert_eq!(generated, transpile(&generated, dialect, dialect));
+    }
+}
+
+#[test]
+fn tsql_national_string_escaping() {
+    for sql in ["SELECT N'it''s'", "SELECT N'雪''''山'", "SELECT N''"] {
+        let generated = transpile(sql, DialectType::TSQL, DialectType::TSQL);
+        assert_eq!(generated, sql);
+        assert_eq!(
+            transpile(&generated, DialectType::TSQL, DialectType::TSQL),
+            sql
+        );
+    }
+}
+
+#[test]
+fn parenthesized_explain_column() {
+    use DialectType::*;
+    for dialect in [
+        PostgreSQL, Snowflake, Databricks, Redshift, TSQL, BigQuery, MySQL,
+    ] {
+        for sql in [
+            "SELECT (explain) FROM t",
+            "SELECT COALESCE((explain + 1), 0) FROM t",
+        ] {
+            assert!(transpile(sql, dialect, dialect)
+                .to_lowercase()
+                .contains("explain"));
+        }
+    }
+    assert!(transpile("SELECT (`explain`) FROM t", MySQL, MySQL).contains("`explain`"));
+    assert!(transpile(
+        "SELECT * FROM (EXPLAIN SYNTAX SELECT 1)",
+        ClickHouse,
+        ClickHouse
+    )
+    .contains("EXPLAIN SYNTAX SELECT 1"));
+}
+
+#[test]
+fn oracle_temporal_conversion_default() {
+    for name in ["TO_DATE", "TO_TIMESTAMP", "TO_TIMESTAMP_TZ"] {
+        for args in ["a DEFAULT NULL ON CONVERSION ERROR",
+                     "a DEFAULT fallback ON CONVERSION ERROR, 'YYYY'",
+                     "NVL(a, b) DEFAULT NULL ON CONVERSION ERROR, 'YYYY', 'NLS_DATE_LANGUAGE = American'"] {
+            let sql = format!("SELECT {name}({args}) FROM t");
+            assert_eq!(transpile(&sql, DialectType::Oracle, DialectType::Oracle), sql);
+        }
+        let invalid = format!("SELECT {name}(a DEFAULT NULL ON ERROR) FROM t");
+        assert!(Dialect::get(DialectType::Oracle).parse(&invalid).is_err());
+    }
+}
+
+#[test]
+fn duckdb_listagg_inline_ordering() {
+    for args in [
+        "a, ',' ORDER BY b",
+        "DISTINCT a, ',' ORDER BY b",
+        "DISTINCT a, ',' ORDER BY a DESC",
+        "a ORDER BY b DESC, a",
+    ] {
+        let sql = format!("SELECT LISTAGG({args}) FROM t");
+        let generated = transpile(&sql, DialectType::DuckDB, DialectType::DuckDB);
+        assert!(generated.contains("ORDER BY"), "{generated}");
+        assert_eq!(
+            generated,
+            transpile(&generated, DialectType::DuckDB, DialectType::DuckDB)
+        );
+        assert_eq!(
+            generated,
+            transpile(
+                &sql.replace("LISTAGG", "STRING_AGG"),
+                DialectType::DuckDB,
+                DialectType::DuckDB
+            )
+        );
     }
 }

@@ -3,6 +3,144 @@ use super::*;
 use crate::dialects::DialectType;
 
 impl Parser {
+    fn explain_modes(source_dialect: DialectType) -> &'static [&'static str] {
+        match source_dialect {
+            DialectType::Generic => &["ANALYZE", "ANALYSE", "VERBOSE"],
+            DialectType::PostgreSQL
+            | DialectType::DuckDB
+            | DialectType::CockroachDB
+            | DialectType::RisingWave
+            | DialectType::Trino
+            | DialectType::Presto
+            | DialectType::Athena
+            | DialectType::Dune
+            | DialectType::DataFusion => &["ANALYZE", "ANALYSE", "VERBOSE"],
+            DialectType::Redshift => &["VERBOSE"],
+            DialectType::SQLite => &["QUERY PLAN"],
+            DialectType::Spark | DialectType::Databricks => {
+                &["EXTENDED", "FORMATTED", "COST", "CODEGEN"]
+            }
+            DialectType::Hive => &[
+                "EXTENDED",
+                "CBO",
+                "AST",
+                "DEPENDENCY",
+                "AUTHORIZATION",
+                "LOCKS",
+                "VECTORIZATION",
+                "ONLY",
+                "SUMMARY",
+                "OPERATOR",
+                "EXPRESSION",
+                "DETAIL",
+                "ANALYZE",
+            ],
+            DialectType::ClickHouse => &[
+                "TABLE OVERRIDE",
+                "CURRENT TRANSACTION",
+                "QUERY TREE",
+                "SYNTAX",
+                "AST",
+                "PLAN",
+                "PIPELINE",
+                "ANALYZE",
+                "ESTIMATE",
+                "WHATIF",
+            ],
+            DialectType::MySQL | DialectType::TiDB => &["ANALYZE", "EXTENDED", "PARTITIONS"],
+            DialectType::Doris => &[
+                "SHAPE PLAN",
+                "ALL PLAN",
+                "MEMO PLAN",
+                "PARSED PLAN",
+                "ANALYZED PLAN",
+                "REWRITTEN PLAN",
+                "OPTIMIZED PLAN",
+                "VERBOSE",
+            ],
+            DialectType::StarRocks => &["ANALYZE", "LOGICAL", "VERBOSE", "COSTS"],
+            DialectType::SingleStore => {
+                &["EXTENDED", "JSON", "DUPLICATE", "MBC", "MPL", "REPRO", "UI"]
+            }
+            DialectType::Materialize => &[
+                "LOCALLY OPTIMIZED PLAN",
+                "OPTIMIZED PLAN",
+                "DECORRELATED PLAN",
+                "RAW PLAN",
+                "PHYSICAL PLAN",
+                "PLAN",
+                "TIMESTAMP",
+                "FILTER PUSHDOWN",
+                "ANALYZE",
+                "CLUSTER",
+                "CPU",
+                "MEMORY",
+                "HINTS",
+                "WITH SKEW",
+            ],
+            DialectType::Oracle | DialectType::HANA | DialectType::Druid | DialectType::Dremio => {
+                &["PLAN"]
+            }
+            DialectType::Drill => &[
+                "PLAN",
+                "INCLUDING ALL ATTRIBUTES",
+                "INCLUDING ATTRIBUTES",
+                "EXCLUDING ATTRIBUTES",
+                "WITH IMPLEMENTATION",
+                "WITHOUT IMPLEMENTATION",
+                "WITH TYPE",
+            ],
+            DialectType::Teradata => &["IN XML", "NODDLTEXT", "STATIC", "DYNAMIC"],
+            DialectType::Vertica => &["LOCAL", "VERBOSE", "JSON", "ANNOTATED"],
+            DialectType::Exasol => &["VIRTUAL"],
+            DialectType::TSQL => &["WITH_RECOMMENDATIONS"],
+            _ => &[],
+        }
+    }
+
+    pub(super) fn starts_parenthesized_explain(&self, offset: usize) -> bool {
+        let source = self.source.as_deref().unwrap_or_default();
+        let Some(keyword) = self.peek_nth(offset) else {
+            return false;
+        };
+        if keyword.token_type != TokenType::Var
+            || !keyword.text(source).eq_ignore_ascii_case("EXPLAIN")
+        {
+            return false;
+        }
+        let Some(next) = self.peek_nth(offset + 1) else {
+            return false;
+        };
+        let dialect = self.config.dialect.unwrap_or_default();
+        let word = next.text(source);
+        matches!(
+            next.token_type,
+            TokenType::Select
+                | TokenType::With
+                | TokenType::From
+                | TokenType::Insert
+                | TokenType::Update
+                | TokenType::Delete
+                | TokenType::Merge
+                | TokenType::Create
+                | TokenType::Table
+                | TokenType::Alter
+                | TokenType::Values
+                | TokenType::LParen
+        ) || (!Self::text_match_excludes_token(next.token_type)
+            && (Self::explain_modes(dialect).iter().any(|mode| {
+                mode.split_whitespace()
+                    .next()
+                    .is_some_and(|head| word.eq_ignore_ascii_case(head))
+            }) || ["FORMAT", "USING", "FOR", "CALL", "EXECUTE", "REPLACE"]
+                .iter()
+                .any(|head| word.eq_ignore_ascii_case(head))
+                || (dialect == DialectType::ClickHouse
+                    && self
+                        .peek_nth(offset + 2)
+                        .is_some_and(|t| t.token_type == TokenType::Eq))))
+    }
+
     fn explain_words(&mut self, words: &str) -> bool {
         if self.check_keyword_text(words) {
             self.skip();
@@ -169,98 +307,7 @@ impl Parser {
         let leading_comments = self.advance()?.comments;
         let mut explain = Explain::new(Expression::Null(Null), source_dialect);
         explain.leading_comments = leading_comments;
-        let modes: &[&str] = match source_dialect {
-            DialectType::Generic => &["ANALYZE", "ANALYSE", "VERBOSE"],
-            DialectType::PostgreSQL
-            | DialectType::DuckDB
-            | DialectType::CockroachDB
-            | DialectType::RisingWave
-            | DialectType::Trino
-            | DialectType::Presto
-            | DialectType::Athena
-            | DialectType::Dune
-            | DialectType::DataFusion => &["ANALYZE", "ANALYSE", "VERBOSE"],
-            DialectType::Redshift => &["VERBOSE"],
-            DialectType::SQLite => &["QUERY PLAN"],
-            DialectType::Spark | DialectType::Databricks => {
-                &["EXTENDED", "FORMATTED", "COST", "CODEGEN"]
-            }
-            DialectType::Hive => &[
-                "EXTENDED",
-                "CBO",
-                "AST",
-                "DEPENDENCY",
-                "AUTHORIZATION",
-                "LOCKS",
-                "VECTORIZATION",
-                "ONLY",
-                "SUMMARY",
-                "OPERATOR",
-                "EXPRESSION",
-                "DETAIL",
-                "ANALYZE",
-            ],
-            DialectType::ClickHouse => &[
-                "TABLE OVERRIDE",
-                "CURRENT TRANSACTION",
-                "QUERY TREE",
-                "SYNTAX",
-                "AST",
-                "PLAN",
-                "PIPELINE",
-                "ANALYZE",
-                "ESTIMATE",
-                "WHATIF",
-            ],
-            DialectType::MySQL | DialectType::TiDB => &["ANALYZE", "EXTENDED", "PARTITIONS"],
-            DialectType::Doris => &[
-                "SHAPE PLAN",
-                "ALL PLAN",
-                "MEMO PLAN",
-                "PARSED PLAN",
-                "ANALYZED PLAN",
-                "REWRITTEN PLAN",
-                "OPTIMIZED PLAN",
-                "VERBOSE",
-            ],
-            DialectType::StarRocks => &["ANALYZE", "LOGICAL", "VERBOSE", "COSTS"],
-            DialectType::SingleStore => {
-                &["EXTENDED", "JSON", "DUPLICATE", "MBC", "MPL", "REPRO", "UI"]
-            }
-            DialectType::Materialize => &[
-                "LOCALLY OPTIMIZED PLAN",
-                "OPTIMIZED PLAN",
-                "DECORRELATED PLAN",
-                "RAW PLAN",
-                "PHYSICAL PLAN",
-                "PLAN",
-                "TIMESTAMP",
-                "FILTER PUSHDOWN",
-                "ANALYZE",
-                "CLUSTER",
-                "CPU",
-                "MEMORY",
-                "HINTS",
-                "WITH SKEW",
-            ],
-            DialectType::Oracle | DialectType::HANA | DialectType::Druid | DialectType::Dremio => {
-                &["PLAN"]
-            }
-            DialectType::Drill => &[
-                "PLAN",
-                "INCLUDING ALL ATTRIBUTES",
-                "INCLUDING ATTRIBUTES",
-                "EXCLUDING ATTRIBUTES",
-                "WITH IMPLEMENTATION",
-                "WITHOUT IMPLEMENTATION",
-                "WITH TYPE",
-            ],
-            DialectType::Teradata => &["IN XML", "NODDLTEXT", "STATIC", "DYNAMIC"],
-            DialectType::Vertica => &["LOCAL", "VERBOSE", "JSON", "ANNOTATED"],
-            DialectType::Exasol => &["VIRTUAL"],
-            DialectType::TSQL => &["WITH_RECOMMENDATIONS"],
-            _ => &[],
-        };
+        let modes = Self::explain_modes(source_dialect);
         loop {
             if self.check(TokenType::LParen)
                 && matches!(

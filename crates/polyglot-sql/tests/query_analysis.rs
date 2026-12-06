@@ -1018,6 +1018,14 @@ fn analyze_query_column_uses_include_scalar_predicate_inputs_but_not_exists_outp
             .any(|usage| usage.reference.table.as_deref() == Some("customers")));
     }
     let analysis = column_use_analysis(
+        "SELECT 1 FROM orders o WHERE (o.id, o.user_id) IN (SELECT c.id, c.name FROM customers c)",
+        true,
+    );
+    let columns: Vec<_> = analysis.column_uses[0].references.iter()
+        .filter(|usage| usage.reference.table.as_deref() == Some("customers"))
+        .map(|usage| usage.reference.column.as_str()).collect();
+    assert_eq!(columns, ["id", "name"]);
+    let analysis = column_use_analysis(
         "SELECT 1 FROM orders o WHERE EXISTS (SELECT c.name FROM customers c WHERE c.id = o.id)",
         true,
     );
@@ -4025,6 +4033,94 @@ fn analyze_query_pivot_cte_does_not_reenter_its_source_470() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn redshift_super_iteration_traces_array_input() {
+    let schema = serde_json::from_value(json!({"tables": [
+        {"schema":"s","name":"t","columns":[{"name":"items","type":"SUPER"}]}
+    ]}))
+    .unwrap();
+    for schema in [None, Some(schema)] {
+        let options = AnalyzeQueryOptions {
+            dialect: DialectType::Redshift,
+            schema,
+            ..Default::default()
+        };
+        for sql in [
+            "SELECT f AS item FROM s.t o, o.items f",
+            "SELECT g AS item FROM s.t o, o.items f, f.children g",
+        ] {
+            let analysis = analyze_query(sql, options.clone()).unwrap();
+            assert_eq!(analysis.base_tables.len(), 1);
+            let refs = &analysis.projections[0].upstream;
+            assert_eq!(refs.len(), 1, "{sql}: {refs:?}");
+            assert_eq!(
+                refs[0].source_name.as_deref(),
+                Some("s.t"),
+                "{sql}: {refs:?}"
+            );
+            assert_eq!(refs[0].column, "items");
+        }
+        let physical = analyze_query("SELECT f.items FROM s.t o, other.items f", options).unwrap();
+        assert_eq!(physical.base_tables.len(), 2);
+    }
+}
+
+#[test]
+fn distinct_keys_are_scoped_column_uses() {
+    use polyglot_sql::ColumnUseContext::Distinct;
+    for (dialect, sql, keys) in [
+        (
+            DialectType::Snowflake,
+            "SELECT DISTINCT a, b FROM s.t",
+            vec!["a", "b"],
+        ),
+        (
+            DialectType::DuckDB,
+            "SELECT DISTINCT ON (k) a, b FROM s.t ORDER BY k",
+            vec!["k"],
+        ),
+        (
+            DialectType::DuckDB,
+            "SELECT a FROM (SELECT DISTINCT a,b FROM s.t) d",
+            vec!["a", "b"],
+        ),
+        (
+            DialectType::DuckDB,
+            "SELECT DISTINCT 1, COUNT(*) FROM s.t",
+            vec![],
+        ),
+        (
+            DialectType::DuckDB,
+            "SELECT a FROM t UNION SELECT b FROM t",
+            vec![],
+        ),
+    ] {
+        let analysis = analyze_query(
+            sql,
+            AnalyzeQueryOptions {
+                dialect,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let uses: Vec<_> = analysis
+            .column_uses
+            .iter()
+            .filter(|u| u.context == Distinct)
+            .collect();
+        assert_eq!(
+            uses.iter()
+                .map(|u| u.expression_sql.as_str())
+                .collect::<Vec<_>>(),
+            keys,
+            "{sql}"
+        );
+        if sql.contains(") d") {
+            assert!(uses.iter().all(|u| u.scope_path.contains("d")));
         }
     }
 }

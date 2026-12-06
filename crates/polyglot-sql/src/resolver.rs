@@ -464,7 +464,7 @@ impl<'a> Resolver<'a> {
         match source {
             Expression::Table(table) => {
                 if table.schema.is_none() && table.catalog.is_none() {
-                    if let Some(source) = self.scope.cte_sources.get(&table.name.name) {
+                    if let Some(source) = self.scope.lookup_cte(&table.name) {
                         return self.extract_columns_from_source(source).unwrap_or_default();
                     }
                 }

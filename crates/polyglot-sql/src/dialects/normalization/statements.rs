@@ -946,6 +946,8 @@ pub(super) fn transform_select_into(
                         tidb_table_options: Vec::new(),
                         inherits: Vec::new(),
                         on_property: None,
+                        tablespace: None,
+                        textimage_on: None,
                         copy_grants: false,
                         using_template: None,
                         rollup: None,

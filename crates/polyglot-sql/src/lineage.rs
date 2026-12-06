@@ -557,6 +557,14 @@ fn normalize_cte_name(ident: &Identifier) -> String {
     }
 }
 
+fn cte_lookup_key(identifier: &Identifier, dialect: Option<DialectType>) -> String {
+    if dialect == Some(DialectType::Snowflake) {
+        crate::scope::cte_binding_key(identifier, dialect)
+    } else {
+        normalize_cte_name(identifier)
+    }
+}
+
 /// Expand SELECT * in CTEs by walking CTE definitions in order and propagating
 /// resolved column lists. This also handles chained CTEs in schema-free lineage
 /// and analysis paths, where full column qualification is not performed.
@@ -569,8 +577,16 @@ fn normalize_cte_name(ident: &Identifier) -> String {
 /// case-insensitively (lowercased), while quoted names preserve their original case.
 /// This matches sqlglot's `normalize_identifiers` behavior.
 pub fn expand_cte_stars(expr: &mut Expression, schema: Option<&dyn Schema>) {
+    expand_cte_stars_for_dialect(expr, schema, schema.and_then(Schema::dialect));
+}
+
+pub(crate) fn expand_cte_stars_for_dialect(
+    expr: &mut Expression,
+    schema: Option<&dyn Schema>,
+    dialect: Option<DialectType>,
+) {
     if let Expression::Prepare(prepare) = expr {
-        expand_cte_stars(&mut prepare.statement, schema);
+        expand_cte_stars_for_dialect(&mut prepare.statement, schema, dialect);
         return;
     }
 
@@ -580,7 +596,7 @@ pub fn expand_cte_stars(expr: &mut Expression, schema: Option<&dyn Schema>) {
             None => {
                 // Fixed table-function outputs are known even without a catalog or CTE.
                 if schema.is_none() {
-                    rewrite_stars_in_query(expr, &HashMap::new(), None);
+                    rewrite_stars_in_query(expr, &HashMap::new(), None, dialect);
                 }
                 return;
             }
@@ -589,7 +605,7 @@ pub fn expand_cte_stars(expr: &mut Expression, schema: Option<&dyn Schema>) {
         let mut resolved_cte_columns: HashMap<String, Vec<String>> = HashMap::new();
 
         for cte in &mut with.ctes {
-            let cte_name = normalize_cte_name(&cte.alias);
+            let cte_name = cte_lookup_key(&cte.alias, dialect);
             let explicit_columns = (!cte.columns.is_empty())
                 .then(|| cte.columns.iter().map(|c| c.name.clone()).collect());
 
@@ -597,7 +613,7 @@ pub fn expand_cte_stars(expr: &mut Expression, schema: Option<&dyn Schema>) {
             // more complex than ordered, non-recursive CTE propagation. Inspect every
             // set-operation arm because the recursive reference normally appears in
             // the right branch after a non-recursive base case.
-            if is_recursive_with && query_references_source(&cte.this, &cte_name) {
+            if is_recursive_with && query_references_source(&cte.this, &cte_name, dialect) {
                 if let Some(columns) = explicit_columns {
                     resolved_cte_columns.insert(cte_name, columns);
                 }
@@ -608,7 +624,7 @@ pub fn expand_cte_stars(expr: &mut Expression, schema: Option<&dyn Schema>) {
             // from the leftmost arm only. Explicit CTE column aliases override those
             // implicit names without preventing safe body expansion.
             let implicit_columns =
-                rewrite_stars_in_query(&mut cte.this, &resolved_cte_columns, schema);
+                rewrite_stars_in_query(&mut cte.this, &resolved_cte_columns, schema, dialect);
             if let Some(columns) = explicit_columns.or(implicit_columns) {
                 resolved_cte_columns.insert(cte_name, columns);
             }
@@ -620,7 +636,7 @@ pub fn expand_cte_stars(expr: &mut Expression, schema: Option<&dyn Schema>) {
     // Also expand stars in every arm of the outer query. WITH can be attached
     // directly to a root set operation, so limiting this to Expression::Select
     // would skip the entire query.
-    rewrite_stars_in_query(expr, &resolved_cte_columns, schema);
+    rewrite_stars_in_query(expr, &resolved_cte_columns, schema, dialect);
 }
 
 /// Get the WITH clause attached to a query root, drilling through parentheses.
@@ -643,13 +659,13 @@ fn query_with_mut(expr: &mut Expression) -> Option<&mut With> {
 ///
 /// This is used to identify recursive CTEs whose self-reference commonly lives
 /// in a non-leftmost set-operation branch.
-fn query_references_source(expr: &Expression, source_name: &str) -> bool {
+fn query_references_source(expr: &Expression, source_name: &str, dialect: Option<DialectType>) -> bool {
     let mut stack = vec![expr];
 
     while let Some(current) = stack.pop() {
         match current {
             Expression::Select(select) => {
-                if get_select_sources(select)
+                if get_select_sources(select, dialect)
                     .iter()
                     .any(|source| source.normalized == source_name)
                 {
@@ -687,6 +703,7 @@ fn rewrite_stars_in_query(
     expr: &mut Expression,
     resolved_ctes: &HashMap<String, Vec<String>>,
     schema: Option<&dyn Schema>,
+    dialect: Option<DialectType>,
 ) -> Option<Vec<String>> {
     let mut leftmost_columns = None;
     let mut stack = vec![expr];
@@ -694,7 +711,7 @@ fn rewrite_stars_in_query(
     while let Some(current) = stack.pop() {
         match current {
             Expression::Select(select) => {
-                let columns = rewrite_stars_in_select(select, resolved_ctes, schema);
+                let columns = rewrite_stars_in_select(select, resolved_ctes, schema, dialect);
                 if leftmost_columns.is_none() {
                     leftmost_columns = Some(columns);
                 }
@@ -727,6 +744,7 @@ fn rewrite_stars_in_select(
     select: &mut Select,
     resolved_ctes: &HashMap<String, Vec<String>>,
     schema: Option<&dyn Schema>,
+    dialect: Option<DialectType>,
 ) -> Vec<String> {
     // The AST represents star expressions in two forms depending on syntax:
     //   - `SELECT *`      → Expression::Star (unqualified star)
@@ -750,7 +768,7 @@ fn rewrite_stars_in_select(
             .collect();
     }
 
-    let sources = get_select_sources(select);
+    let sources = get_select_sources(select, dialect);
     let mut new_expressions = Vec::new();
     let mut result_columns = Vec::new();
 
@@ -759,7 +777,7 @@ fn rewrite_stars_in_select(
             Expression::Star(star) => {
                 let qual = star.table.as_ref();
                 let expanded = (!star.has_except_pattern())
-                    .then(|| expand_star_from_sources(qual, &sources, resolved_ctes, schema))
+                    .then(|| expand_star_from_sources(qual, &sources, resolved_ctes, schema, dialect))
                     .flatten();
                 if let Some(expanded) = expanded {
                     for (src_alias, col_name) in &expanded {
@@ -782,7 +800,7 @@ fn rewrite_stars_in_select(
             Expression::Column(c) if c.name.name == "*" => {
                 let qual = c.table.as_ref();
                 if let Some(expanded) =
-                    expand_star_from_sources(qual, &sources, resolved_ctes, schema)
+                    expand_star_from_sources(qual, &sources, resolved_ctes, schema, dialect)
                 {
                     for (_src_alias, col_name) in &expanded {
                         // Keep the original table qualifier for qualified stars (table.*)
@@ -816,14 +834,16 @@ fn expand_star_from_sources(
     sources: &[SourceInfo],
     resolved_ctes: &HashMap<String, Vec<String>>,
     schema: Option<&dyn Schema>,
+    dialect: Option<DialectType>,
 ) -> Option<Vec<(String, String)>> {
     let mut expanded = Vec::new();
 
     if let Some(qual) = qualifier {
         // Qualified star: table.*
-        let qual_normalized = normalize_cte_name(qual);
+        let qual_normalized = cte_lookup_key(qual, dialect);
         for src in sources {
-            if src.normalized == qual_normalized || src.alias.to_lowercase() == qual_normalized {
+            let alias = if src.alias_quoted { Identifier::quoted(&src.alias) } else { Identifier::new(&src.alias) };
+            if cte_lookup_key(&alias, dialect) == qual_normalized {
                 if src.transforms_columns {
                     return None;
                 }
@@ -922,6 +942,7 @@ fn get_expression_output_name(expr: &Expression) -> Option<String> {
 /// Source info extracted from a SELECT's FROM/JOIN clauses in a single pass.
 struct SourceInfo {
     alias: String,
+    alias_quoted: bool,
     /// Whether this source was introduced through a quoted identifier.
     ///
     /// The schema-less star passthrough heuristic must stay conservative for
@@ -940,13 +961,14 @@ struct SourceInfo {
 
 /// Extract source info (alias, normalized CTE name, fully-qualified name) from a
 /// SELECT's FROM and JOIN clauses in a single pass.
-fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
+fn get_select_sources(select: &Select, dialect: Option<DialectType>) -> Vec<SourceInfo> {
     let mut sources = Vec::new();
 
-    fn extract_source(expr: &Expression) -> Option<SourceInfo> {
+    fn extract_source(expr: &Expression, dialect: Option<DialectType>) -> Option<SourceInfo> {
         fn virtual_source_info(alias: &Identifier) -> SourceInfo {
             SourceInfo {
                 alias: alias.name.clone(),
+                alias_quoted: alias.quoted,
                 quoted: alias.quoted,
                 normalized: normalize_cte_name(alias),
                 fq_name: alias.name.clone(),
@@ -958,6 +980,7 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
         fn named_virtual_source_info(alias: &str) -> SourceInfo {
             SourceInfo {
                 alias: alias.to_string(),
+                alias_quoted: false,
                 quoted: false,
                 normalized: alias.to_lowercase(),
                 fq_name: alias.to_string(),
@@ -968,7 +991,7 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
 
         match expr {
             Expression::Table(t) => {
-                let normalized = normalize_cte_name(&t.name);
+                let normalized = cte_lookup_key(&t.name, dialect);
                 let alias = t
                     .alias
                     .as_ref()
@@ -985,6 +1008,7 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
                 let fq_name = parts.join(".");
                 Some(SourceInfo {
                     alias,
+                    alias_quoted: t.alias.as_ref().unwrap_or(&t.name).quoted,
                     quoted: t.name.quoted,
                     normalized,
                     fq_name,
@@ -999,6 +1023,7 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
                 let fq_name = alias.clone();
                 Some(SourceInfo {
                     alias,
+                    alias_quoted: alias_identifier.quoted,
                     quoted: alias_identifier.quoted,
                     normalized,
                     fq_name,
@@ -1037,6 +1062,7 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
                 );
                 Some(SourceInfo {
                     alias: alias.clone(),
+                    alias_quoted: false,
                     quoted: false,
                     normalized: alias.to_lowercase(),
                     fq_name: alias,
@@ -1051,6 +1077,7 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
                 );
                 Some(SourceInfo {
                     alias: alias.clone(),
+                    alias_quoted: false,
                     quoted: false,
                     normalized: alias.to_lowercase(),
                     fq_name: alias,
@@ -1058,14 +1085,14 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
                     declared_columns: Vec::new(),
                 })
             }
-            Expression::Paren(p) => extract_source(&p.this),
+            Expression::Paren(p) => extract_source(&p.this, dialect),
             _ => None,
         }
     }
 
     if let Some(from) = &select.from {
         for expr in &from.expressions {
-            if let Some(info) = extract_source(expr) {
+            if let Some(info) = extract_source(expr, dialect) {
                 sources.push(info);
             }
         }
@@ -1074,12 +1101,12 @@ fn get_select_sources(select: &Select) -> Vec<SourceInfo> {
         if is_semi_or_anti_join_kind(join.kind) {
             continue;
         }
-        if let Some(info) = extract_source(&join.this) {
+        if let Some(info) = extract_source(&join.this, dialect) {
             sources.push(info);
         }
     }
     for lateral_view in &select.lateral_views {
-        if let Some(info) = extract_source(&Expression::LateralView(Box::new(lateral_view.clone())))
+        if let Some(info) = extract_source(&Expression::LateralView(Box::new(lateral_view.clone())), dialect)
         {
             sources.push(info);
         }
@@ -1137,6 +1164,7 @@ const MAX_LINEAGE_DEPTH: usize = 64;
 struct ScopeId(usize);
 
 struct IndexedScope {
+    correlation_parent: Option<ScopeId>,
     scope: Scope,
     output_index: OnceCell<OutputIndex>,
     subquery_scopes: Vec<ScopeId>,
@@ -1239,7 +1267,7 @@ impl<'a> ScopedLineage<'a> {
         for cte_scope in inherited_ctes {
             if let Expression::Cte(cte) = &cte_scope.expression {
                 if visible_ctes
-                    .get(&cte.alias.name)
+                    .get(&crate::scope::cte_binding_key(&cte.alias, Some(dialect)))
                     .is_some_and(|source| source.expression == cte_scope.expression)
                     && !ctes
                         .iter()
@@ -1268,7 +1296,7 @@ impl<'a> ScopedLineage<'a> {
             &self.context,
             self.root,
             self.dialect,
-            source,
+            SourceQualifier::Bound(source),
             column,
             column,
             false,
@@ -1341,7 +1369,7 @@ impl<'a> ScopedLineage<'a> {
         )
     }
 
-    pub(crate) fn subquery_output(&self, index: usize) -> Result<TraceNode> {
+    pub(crate) fn subquery_output(&self, index: usize, ordinal: usize) -> Result<TraceNode> {
         let scope_id = *self
             .context
             .indexed(self.root)
@@ -1349,7 +1377,7 @@ impl<'a> ScopedLineage<'a> {
             .get(index)
             .ok_or_else(|| Error::internal("missing scalar subquery scope"))?;
         to_node_inner(
-            ColumnRef::Index(0),
+            ColumnRef::Index(ordinal),
             &self.context,
             scope_id,
             self.dialect,
@@ -1377,7 +1405,7 @@ impl<'a> LineageScopeContext<'a> {
     }
 
     fn insert_scope(&mut self, mut scope: Scope) -> ScopeId {
-        let subquery_scopes = std::mem::take(&mut scope.subquery_scopes)
+        let subquery_scopes: Vec<_> = std::mem::take(&mut scope.subquery_scopes)
             .into_iter()
             .map(|child| self.insert_scope(child))
             .collect();
@@ -1389,13 +1417,19 @@ impl<'a> LineageScopeContext<'a> {
             .into_iter()
             .map(|child| self.insert_scope(child))
             .collect();
-        let union_scopes = std::mem::take(&mut scope.union_scopes)
+        let union_scopes: Vec<_> = std::mem::take(&mut scope.union_scopes)
             .into_iter()
             .map(|child| self.insert_scope(child))
             .collect();
 
         let id = ScopeId(self.scopes.len());
+        // Scalar subqueries can reference the enclosing query. Set-operation
+        // branches inherit that visibility through their compound query.
+        for child in subquery_scopes.iter().chain(&union_scopes) {
+            self.scopes[child.0].correlation_parent = Some(id);
+        }
         self.scopes.push(IndexedScope {
+            correlation_parent: None,
             scope,
             output_index: OnceCell::new(),
             subquery_scopes,
@@ -1587,22 +1621,24 @@ fn to_node_inner(
     }
 
     // 6. Subqueries in select — trace through scalar subqueries
-    for query in query_expressions_in_scope(&select_expr) {
+    for (query, width) in query_expressions_in_scope(&select_expr) {
         for &sq_scope_id in &context.indexed(scope_id).subquery_scopes {
             if context.scope(sq_scope_id).expression == *query {
-                if let Ok(child) = to_node_inner(
-                    ColumnRef::Index(0),
-                    context,
-                    sq_scope_id,
-                    dialect,
-                    &column_name,
-                    "",
-                    "",
-                    trim_selects,
-                    &descendant_cte_scopes,
-                    depth + 1,
-                ) {
-                    node.downstream.push(child);
+                for ordinal in 0..width {
+                    if let Ok(child) = to_node_inner(
+                        ColumnRef::Index(ordinal),
+                        context,
+                        sq_scope_id,
+                        dialect,
+                        &column_name,
+                        "",
+                        "",
+                        trim_selects,
+                        &descendant_cte_scopes,
+                        depth + 1,
+                    ) {
+                        node.downstream.push(child);
+                    }
                 }
                 break;
             }
@@ -1620,13 +1656,12 @@ fn to_node_inner(
     for col_ref in col_refs {
         let col_name = &col_ref.column;
         if let Some(ref table_id) = col_ref.table {
-            let tbl = &table_id.name;
             resolve_qualified_column(
                 &mut node,
                 context,
                 scope_id,
                 dialect,
-                tbl,
+                SourceQualifier::Written(table_id),
                 col_name,
                 &column_name,
                 trim_selects,
@@ -1654,7 +1689,7 @@ fn to_node_inner(
                             context,
                             scope_id,
                             dialect,
-                            &table_id.name,
+                            SourceQualifier::Written(table_id),
                             &alias_ref.column,
                             &column_name,
                             trim_selects,
@@ -1712,7 +1747,7 @@ fn effective_scope_expression(expr: &Expression) -> &Expression {
     }
 }
 
-fn query_expressions_in_scope(expr: &Expression) -> Vec<&Expression> {
+fn query_expressions_in_scope(expr: &Expression) -> Vec<(&Expression, usize)> {
     let mut queries = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1740,7 +1775,11 @@ fn query_expressions_in_scope(expr: &Expression) -> Vec<&Expression> {
         if let Some(query) = query {
             let key = query as *const Expression as usize;
             if seen.insert(key) {
-                queries.push(query);
+                let width = match node {
+                    Expression::In(predicate) => crate::scope::row_constructor_width(&predicate.this).unwrap_or(1),
+                    _ => 1,
+                };
+                queries.push((query, width));
             }
         }
     }
@@ -2017,18 +2056,44 @@ fn trace_cte_column(
     shared.as_ref().map(TraceNode::sharing)
 }
 
+enum SourceQualifier<'a> {
+    Written(&'a Identifier),
+    Bound(&'a str),
+}
+
 fn resolve_qualified_column(
     node: &mut TraceNode,
     context: &LineageScopeContext,
     scope_id: ScopeId,
     dialect: Option<DialectType>,
-    table: &str,
+    table: SourceQualifier<'_>,
     col_name: &str,
     parent_name: &str,
     trim_selects: bool,
     all_cte_scopes: &[ScopeId],
     depth: usize,
 ) {
+    let (scope_id, table) = match table {
+        SourceQualifier::Bound(name) => (scope_id, name),
+        SourceQualifier::Written(identifier) => {
+            let owner = std::iter::successors(Some(scope_id), |id| {
+                context.indexed(*id).correlation_parent
+            }).find_map(|id| {
+                crate::scope::qualified_source_name(context.scope(id), identifier, dialect)
+                    .map(|name| (id, name))
+            });
+            match owner {
+                Some(binding) => binding,
+                None if context.conservative => {
+                    let mut child = make_table_column_node(&identifier.name, col_name);
+                    child.source_kind = SourceKind::Unknown;
+                    node.downstream.push(child);
+                    return;
+                }
+                None => (scope_id, identifier.name.as_str()),
+            }
+        }
+    };
     let scope = context.scope(scope_id);
     // Resolve CTE alias: if `table` is a FROM alias for a CTE (e.g., `FROM my_cte AS t`),
     // resolve it to the actual CTE name so the CTE scope lookup succeeds.
@@ -2077,14 +2142,23 @@ fn resolve_qualified_column(
 
     // Check if table is a CTE reference — check both the current scope's cte_sources
     // and ancestor CTE scopes (for sibling CTEs in parent WITH clauses).
-    let is_cte = scope.cte_sources.contains_key(effective_table)
-        || all_cte_scopes.iter().any(
-            |scope_id| matches!(&context.scope(*scope_id).expression, Expression::Cte(cte) if cte.alias.name == effective_table),
-        );
+    let is_cte = scope.sources.get(table).map_or_else(
+        || scope.cte_sources.contains_key(effective_table)
+            || all_cte_scopes.iter().any(|id| matches!(&context.scope(*id).expression,
+                Expression::Cte(cte) if cte.alias.name == effective_table)),
+        |source| source.kind == SourceKind::Cte,
+    );
     if is_cte {
-        if let Some(child_scope_id) =
-            find_child_scope_in(context, all_cte_scopes, scope_id, effective_table)
-        {
+        let binding = scope.sources.get(table).and_then(|source| match &source.expression {
+            Expression::Cte(cte) => Some(&cte.alias),
+            _ => None,
+        });
+        let child_scope = binding.and_then(|alias| {
+            context.indexed(scope_id).cte_scopes.iter().chain(all_cte_scopes).copied()
+                .find(|id| matches!(&context.scope(*id).expression,
+                    Expression::Cte(cte) if cte.alias == *alias))
+        }).or_else(|| find_child_scope_in(context, all_cte_scopes, scope_id, effective_table));
+        if let Some(child_scope_id) = child_scope {
             if let Some(child) = trace_cte_column(
                 context,
                 dialect,
@@ -2410,8 +2484,7 @@ fn pre_pivot_output_columns(source: &Expression, scope: &Scope) -> Option<Vec<St
     match source {
         Expression::Subquery(subquery) => known_output_columns(&subquery.this),
         Expression::Table(table) if table.schema.is_none() && table.catalog.is_none() => scope
-            .cte_sources
-            .get(&table.name.name)
+            .lookup_cte(&table.name)
             .and_then(|source| known_output_columns(&source.expression)),
         Expression::Paren(paren) => pre_pivot_output_columns(&paren.this, scope),
         _ => None,
@@ -2584,7 +2657,7 @@ fn attach_pivot_input_column(
             let table_name = table.name.name.as_str();
             if table.schema.is_none()
                 && table.catalog.is_none()
-                && scope.cte_sources.contains_key(table_name)
+                && scope.lookup_cte(&table.name).is_some()
             {
                 // The visible source under this name is the pivot wrapper.
                 // Resolve its input CTE directly instead of entering that same
@@ -2645,7 +2718,7 @@ fn attach_pivot_input_column(
                     context,
                     source_scope_id,
                     dialect,
-                    &table.name,
+                    SourceQualifier::Written(table),
                     &col_ref.column,
                     &node.name.clone(),
                     trim_selects,
@@ -2689,7 +2762,7 @@ fn attach_pivot_input_column(
                     context,
                     scope_id,
                     dialect,
-                    &table.name,
+                    SourceQualifier::Written(table),
                     &col_ref.column,
                     &node.name.clone(),
                     trim_selects,
@@ -2710,22 +2783,10 @@ fn attach_pivot_input_column(
 /// `"alias"` → CTE expression, but `cte_sources` only contains `"my_cte"`.
 /// This function checks if `name` is such an alias and returns the CTE name.
 fn resolve_cte_alias(scope: &Scope, name: &str) -> Option<String> {
-    // If it's already a known CTE name, no resolution needed
-    if scope.cte_sources.contains_key(name) {
-        return None;
+    match &scope.sources.get(name)?.expression {
+        Expression::Cte(cte) => Some(cte.alias.name.clone()),
+        _ => None,
     }
-    // Check if the source's expression is a CTE — if so, extract the CTE name
-    if let Some(source_info) = scope.sources.get(name) {
-        if source_info.is_scope {
-            if let Expression::Cte(cte) = &source_info.expression {
-                let cte_name = &cte.alias.name;
-                if scope.cte_sources.contains_key(cte_name) {
-                    return Some(cte_name.clone());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn resolve_unqualified_column(
@@ -2751,7 +2812,7 @@ fn resolve_unqualified_column(
             context,
             scope_id,
             dialect,
-            &tbl,
+            SourceQualifier::Bound(&tbl),
             col_name,
             parent_name,
             trim_selects,
@@ -2768,7 +2829,7 @@ fn resolve_unqualified_column(
             context,
             scope_id,
             dialect,
-            tbl,
+            SourceQualifier::Bound(tbl),
             col_name,
             parent_name,
             trim_selects,
@@ -2947,8 +3008,7 @@ fn attach_virtual_source_dependencies(
         }
 
         if let Some(table_id) = col_ref.table {
-            let table = table_id.name;
-            if table == source_alias {
+            if table_id.name == source_alias {
                 continue;
             }
             resolve_qualified_column(
@@ -2956,7 +3016,7 @@ fn attach_virtual_source_dependencies(
                 context,
                 scope_id,
                 dialect,
-                &table,
+                SourceQualifier::Written(&table_id),
                 &col_ref.column,
                 &parent_name,
                 trim_selects,
@@ -2971,7 +3031,7 @@ fn attach_virtual_source_dependencies(
                     context,
                     scope_id,
                     dialect,
-                    &non_virtual_sources[0],
+                    SourceQualifier::Bound(&non_virtual_sources[0]),
                     &col_ref.column,
                     &parent_name,
                     trim_selects,
@@ -3614,7 +3674,7 @@ fn synthesize_star_passthrough_expr(
     name: &str,
     dialect: Option<DialectType>,
 ) -> Option<Expression> {
-    let sources = get_select_sources(select);
+    let sources = get_select_sources(select, dialect);
     if sources.is_empty() {
         return None;
     }

@@ -859,3 +859,106 @@ fn shared_cte_traces_preserve_function_order() {
     assert_eq!(upstream.len(), 1);
     assert_eq!(upstream[0].path_functions, ["UPPER", "LOWER"]);
 }
+
+#[test]
+fn lineage_matches_qualified_aliases_using_dialect_identifier_rules() {
+    let schema = serde_json::from_value(serde_json::json!({"tables": [
+        {"schema": "s", "name": "t", "columns": [{"name": "a", "type": "INT"}]}
+    ]}))
+    .unwrap();
+    for (dialect, qualifier, alias, resolved) in [
+        (DialectType::Snowflake, "o", "O", true),
+        (DialectType::DuckDB, "o", "O", true),
+        (DialectType::PostgreSQL, "o", "O", true),
+        (DialectType::Redshift, r#""X""#, "x", true),
+        (DialectType::Snowflake, r#""o""#, "O", false),
+        (DialectType::PostgreSQL, r#""O""#, "o", false),
+    ] {
+        for catalog in [None, Some(&schema)] {
+            let sql = format!("SELECT {qualifier}.a FROM s.t AS {alias}");
+            let analysis = analyze_query(
+                &sql,
+                AnalyzeQueryOptions {
+                    dialect,
+                    schema: catalog.cloned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let refs = &analysis.projections[0].upstream;
+            assert_eq!(refs.len(), 1, "{dialect:?}: {sql}");
+            assert_eq!(
+                refs[0].source_name.as_deref() == Some("s.t"),
+                resolved,
+                "{dialect:?}: {sql} {refs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_subquery_projection_uses_nearest_qualifier_binding() {
+    let schema: polyglot_sql::ValidationSchema = serde_json::from_value(serde_json::json!({"tables": [
+        {"schema": "s", "name": "t", "columns": [{"name": "b", "type": "INT"}, {"name": "k", "type": "INT"}]},
+        {"schema": "s", "name": "u", "columns": [{"name": "x", "type": "INT"}, {"name": "k", "type": "INT"}]}
+    ]})).unwrap();
+    for (inner, expected) in [
+        ("SELECT t.b + MAX(u.x) FROM s.u u WHERE u.k = t.k", vec![("s.t", "B"), ("s.u", "X")]),
+        ("SELECT MAX(t.x) FROM s.u t", vec![("s.u", "X")]),
+    ] {
+        let sql = format!("SELECT ({inner}) AS m FROM s.t t");
+        let analysis = analyze_query(&sql, AnalyzeQueryOptions {
+            dialect: DialectType::Snowflake, schema: Some(schema.clone()), ..Default::default()
+        }).unwrap();
+        let mut sources: Vec<_> = analysis.projections[0].upstream.iter()
+            .map(|reference| (reference.table.as_deref().unwrap_or(""), reference.column.as_str()))
+            .collect();
+        sources.sort();
+        assert_eq!(sources, expected, "{sql}");
+    }
+}
+
+#[test]
+fn snowflake_cte_binding_respects_quoted_relation_case() {
+    let schema: polyglot_sql::ValidationSchema =
+        serde_json::from_value(serde_json::json!({"tables": [
+            {"schema": "s", "name": "t", "columns": [{"name": "a", "type": "INT"}]},
+            {"name": "\"c\"", "columns": [{"name": "z", "type": "INT"}]}
+        ]}))
+        .unwrap();
+    for catalog in [Some(&schema), None] {
+        for (name, reads_cte) in [("c", true), (r#""C""#, true), (r#""c""#, false)] {
+            let sql = format!("WITH c AS (SELECT a FROM s.t) SELECT a FROM {name}");
+            let analysis = analyze_query(
+                &sql,
+                AnalyzeQueryOptions {
+                    dialect: DialectType::Snowflake,
+                    schema: catalog.cloned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let refs = &analysis.projections[0].upstream;
+            assert_eq!(refs.len(), 1);
+            assert_eq!(
+                refs[0].table.as_deref() == Some("s.t"),
+                reads_cte,
+                "{sql}: {refs:?}"
+            );
+            assert_eq!(refs[0].source_kind, polyglot_sql::scope::SourceKind::Table);
+        }
+    }
+    let sql = r#"WITH c AS (SELECT a FROM s.t), "c" AS (SELECT z FROM s.u) SELECT z FROM "c""#;
+    let analysis = analyze_query(
+        sql,
+        AnalyzeQueryOptions {
+            dialect: DialectType::Snowflake,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.projections[0].upstream[0].table.as_deref(),
+        Some("s.u")
+    );
+}

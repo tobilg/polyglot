@@ -864,6 +864,7 @@ from polyglot_sql._polyglot_sql import (  # pyright: ignore[reportMissingImports
     Operator,
     OptionsProperty,
     Or,
+    OracleConversion,
     OracleTableProperty,
     Ordered,
     OrderBy,

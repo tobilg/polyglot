@@ -796,6 +796,7 @@ pub enum Expression {
     UniqueKeyProperty(Box<UniqueKeyProperty>),
     AggregateKeyProperty(Box<UniqueKeyProperty>),
     OracleTableProperty(Box<OracleTableProperty>),
+    OracleConversion(Box<OracleConversion>),
     RollupProperty(Box<RollupProperty>),
     PartitionBoundSpec(Box<PartitionBoundSpec>),
     PartitionedOfProperty(Box<PartitionedOfProperty>),
@@ -2515,6 +2516,7 @@ impl Expression {
             Expression::RefreshTriggerProperty(_) => "refresh_trigger_property",
             Expression::UniqueKeyProperty(_) => "unique_key_property",
             Expression::AggregateKeyProperty(_) => "aggregate_key_property",
+            Expression::OracleConversion(_) => "oracle_conversion",
             Expression::OracleTableProperty(_) => "oracle_table_property",
             Expression::RollupProperty(_) => "rollup_property",
             Expression::PartitionBoundSpec(_) => "partition_bound_spec",
@@ -8397,6 +8399,7 @@ pub enum OnCommit {
     PreserveRows,
     /// ON COMMIT DELETE ROWS
     DeleteRows,
+    Drop,
 }
 
 /// TiDB `AUTO_RANDOM[(shard_bits[, range_bits])]` column attribute.
@@ -8539,6 +8542,12 @@ pub struct CreateTable {
     /// TSQL ON filegroup or ON filegroup (partition_column) clause
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_property: Option<OnProperty>,
+    /// PostgreSQL tablespace for this table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tablespace: Option<Identifier>,
+    /// SQL Server filegroup for large object data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub textimage_on: Option<Identifier>,
     /// Snowflake: COPY GRANTS clause to copy privileges from replaced table
     #[serde(default)]
     pub copy_grants: bool,
@@ -8626,6 +8635,8 @@ impl CreateTable {
             tidb_table_options: Vec::new(),
             inherits: Vec::new(),
             on_property: None,
+            tablespace: None,
+            textimage_on: None,
             copy_grants: false,
             using_template: None,
             rollup: None,
@@ -8650,6 +8661,8 @@ pub enum SortOrder {
 #[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(TS))]
 pub enum ConstraintType {
+    /// Index into ColumnDef.constraints for dialect-specific syntax in declaration order.
+    Stored(usize),
     NotNull,
     Null,
     PrimaryKey,
@@ -8858,6 +8871,18 @@ impl ColumnDef {
 #[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(TS))]
 pub enum ColumnConstraint {
+    MaskingPolicy(MaskingPolicyColumnConstraint),
+    RowGuidCol,
+    MaskedWith {
+        function: String,
+    },
+    EncryptedWith {
+        options: Vec<OptionEntry>,
+    },
+    InlineIndex {
+        name: Identifier,
+        clustered: Option<String>,
+    },
     NotNull,
     Null,
     Unique,
@@ -9393,6 +9418,11 @@ pub enum AlterTableAction {
         partition_by: Option<Expression>,
     },
     Force,
+    /// SQL Server CHECK/NOCHECK CONSTRAINT. An empty name list represents ALL.
+    CheckConstraints {
+        enabled: bool,
+        names: Vec<Identifier>,
+    },
     DropCheck {
         name: Identifier,
     },
@@ -12863,7 +12893,17 @@ pub struct ClickHouseRefresh {
     pub append: bool,
 }
 
-/// UniqueKeyProperty
+/// Oracle conversion with an explicit fallback if conversion fails.
+#[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(TS))]
+pub struct OracleConversion {
+    pub name: String,
+    pub input: Expression,
+    pub fallback: Expression,
+    pub format: Option<Expression>,
+    pub nlsparam: Option<Expression>,
+}
+
 /// Oracle physical table/storage attributes.
 #[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(TS))]

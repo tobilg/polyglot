@@ -13,7 +13,7 @@ use crate::expressions::{
 use crate::resolver::{Resolver, ResolverError};
 use crate::schema::{normalize_name, Schema};
 use crate::scope::{
-    build_scope_with_ctes, selected_reference_scope, traverse_scope, Scope, SourceInfo, SourceKind,
+    build_scope_for_dialect, selected_reference_scope, traverse_scope, Scope, SourceInfo, SourceKind,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -237,10 +237,10 @@ fn qualify_query_inner(
     if let Some(with) = &mut with {
         pushdown_cte_alias_columns_with(with);
         for cte in &mut with.ctes {
-            let name = cte.alias.name.clone();
+            let name = crate::scope::cte_binding_key(&cte.alias, dialect);
             if with.recursive {
                 ctes.retain(|existing, _| {
-                    normalize_name(existing, dialect, true, true)
+                    dialect == Some(DialectType::Snowflake) || normalize_name(existing, dialect, true, true)
                         != normalize_name(&name, dialect, true, true)
                 });
                 ctes.insert(
@@ -256,7 +256,7 @@ fn qualify_query_inner(
             // reference a genuinely enclosing correlated query.
             cte.this = qualify_nested_queries(cte.this.clone(), schema, options, &ctes, outer)?;
             ctes.retain(|existing, _| {
-                normalize_name(existing, dialect, true, true)
+                dialect == Some(DialectType::Snowflake) || normalize_name(existing, dialect, true, true)
                     != normalize_name(&name, dialect, true, true)
             });
             ctes.insert(
@@ -279,9 +279,9 @@ fn qualify_query_inner(
             for source in sources {
                 let mut visible_outer = outer.to_vec();
                 if is_lateral_source(&source) {
-                    visible_outer.push(selected_reference_scope(&build_scope_with_ctes(
+                    visible_outer.push(selected_reference_scope(&build_scope_for_dialect(
                         &Expression::Select(select.clone()),
-                        &ctes,
+                        &ctes, dialect,
                     )));
                 }
                 let qualified =
@@ -300,9 +300,9 @@ fn qualify_query_inner(
                         | JoinKind::OuterApply
                 )
             {
-                visible_outer.push(selected_reference_scope(&build_scope_with_ctes(
+                visible_outer.push(selected_reference_scope(&build_scope_for_dialect(
                     &Expression::Select(select.clone()),
-                    &ctes,
+                    &ctes, dialect,
                 )));
             }
             join.this = qualify_nested_queries(join.this, schema, options, &ctes, &visible_outer)?;
@@ -311,7 +311,7 @@ fn qualify_query_inner(
     }
 
     if matches!(expression, Expression::Select(_)) {
-        let scope = selected_reference_scope(&build_scope_with_ctes(&expression, &ctes));
+        let scope = selected_reference_scope(&build_scope_for_dialect(&expression, &ctes, dialect));
         let mut nested_outer = outer.to_vec();
         nested_outer.push(scope.clone());
         // Temporarily detach relation queries: they were already visited, and
@@ -420,7 +420,7 @@ pub fn validate_qualify_columns(expression: &Expression) -> QualifyColumnsResult
 }
 
 /// Get the alias or table name from a table expression in FROM/JOIN context.
-fn get_source_name(expr: &Expression) -> Option<String> {
+pub(crate) fn get_source_name(expr: &Expression) -> Option<String> {
     match expr {
         Expression::Table(t) => Some(
             t.alias
@@ -869,6 +869,9 @@ pub(crate) fn normalize_dotted_columns_in_scope(
 ) -> QualifyColumnsResult<()> {
     for expression in &mut select.expressions {
         normalize_dotted_columns_in_expression(expression, scope, resolver)?;
+    }
+    if let Some(prewhere) = &mut select.prewhere {
+        normalize_dotted_columns_in_expression(prewhere, scope, resolver)?;
     }
     if let Some(where_clause) = &mut select.where_clause {
         normalize_dotted_columns_in_expression(&mut where_clause.this, scope, resolver)?;

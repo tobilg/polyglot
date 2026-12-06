@@ -2494,15 +2494,11 @@ fn check_types(
                     .as_ref()
                     .and_then(|query| projection_families(query, schema_map, dialect))
                 {
-                    let left = crate::scope::scope_query(&in_expr.this);
-                    let width = match left {
-                        Expression::Tuple(tuple) => tuple.expressions.len(),
-                        Expression::Function(f) if f.name.eq_ignore_ascii_case("ROW") => {
-                            f.args.len()
-                        }
+                    let width = match crate::scope::row_constructor_width(&in_expr.this) {
+                        Some(width) => width,
                         // A composite value may match a single composite output or a row.
-                        _ if this_family == TypeFamily::Struct => continue,
-                        _ => 1,
+                        None if this_family == TypeFamily::Struct => continue,
+                        None => 1,
                     };
                     let possible_composite = width > 1
                         && matches!(
@@ -3374,6 +3370,82 @@ fn order_by_validation_columns(
     columns
 }
 
+fn validate_using_keys(
+    select: &crate::expressions::Select,
+    scope: &crate::scope::Scope,
+    resolver: &mut Resolver,
+    options: ReferenceValidationOptions,
+    errors: &mut Vec<ValidationError>,
+) {
+    if !select.joins.iter().any(|join| !join.using.is_empty()) {
+        return;
+    }
+    let mut source_columns = |relation: &Expression| {
+        let name = match relation {
+            Expression::Alias(alias) => Some(alias.alias.name.clone()),
+            Expression::Subquery(query) => Some(
+                query
+                    .alias
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default(),
+            ),
+            Expression::Values(values) => Some(
+                values
+                    .alias
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default(),
+            ),
+            _ => crate::optimizer::qualify_columns::get_source_name(relation),
+        };
+        let columns = name
+            .as_ref()
+            .and_then(|name| resolver.get_source_columns(name).ok());
+        (name.unwrap_or_default(), columns.unwrap_or_default())
+    };
+    let mut left: Vec<_> = select
+        .from
+        .iter()
+        .flat_map(|from| &from.expressions)
+        .map(&mut source_columns)
+        .collect();
+    for join in &select.joins {
+        let right = source_columns(&join.this);
+        for key in &join.using {
+            for (side, inputs) in [
+                ("left", left.as_slice()),
+                ("right", std::slice::from_ref(&right)),
+            ] {
+                if !inputs.is_empty()
+                    && inputs.iter().all(|(name, columns)| {
+                        !columns.is_empty()
+                            && !source_has_column(scope, name, columns, key, options.dialect)
+                    })
+                {
+                    errors.push(reference_diagnostic(
+                        format!(
+                            "Unknown column '{}' on the {side} side of JOIN USING",
+                            key.name
+                        ),
+                        validation_codes::E_UNKNOWN_COLUMN,
+                        options.strict,
+                        key.span,
+                    ));
+                }
+            }
+        }
+        match join.kind {
+            JoinKind::Semi | JoinKind::Anti | JoinKind::LeftSemi | JoinKind::LeftAnti => {}
+            JoinKind::RightSemi | JoinKind::RightAnti => {
+                left.clear();
+                left.push(right);
+            }
+            _ => left.push(right),
+        }
+    }
+}
+
 fn validate_scope_columns(
     scope: &crate::scope::Scope,
     ancestors: &[&crate::scope::Scope],
@@ -3435,6 +3507,9 @@ fn validate_scope_columns(
         .chain(ancestors.iter().copied())
         .map(|scope| (scope, Resolver::new(scope, resolver_schema, true)))
         .collect();
+    if matches!(dialect, DialectType::Spark | DialectType::Databricks) {
+        validate_using_keys(select, scope, &mut resolvers[0].1, options, &mut errors);
+    }
     let using_columns: HashSet<String> = select
         .joins
         .iter()

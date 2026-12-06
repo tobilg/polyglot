@@ -12,7 +12,7 @@ use crate::lineage::{ScopedLineage, TraceNode};
 use crate::optimizer::annotate_types::annotate_types;
 use crate::optimizer::qualify_schema_aware_expression;
 use crate::schema::{MappingSchema, Schema};
-use crate::scope::{build_scope, Scope, SourceInfo, SourceKind};
+use crate::scope::{build_scope_for_dialect, expression_source_identifier, Scope, SourceInfo, SourceKind};
 use crate::traversal::{
     contains_aggregate, is_aggregate, is_arithmetic, is_comparison, is_logical, ExpressionWalk,
 };
@@ -68,6 +68,7 @@ pub enum ColumnUseContext {
     Join,
     Filter,
     Group,
+    Distinct,
     Having,
     Qualify,
     WindowPartition,
@@ -340,9 +341,10 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         };
     }
 
-    crate::lineage::expand_cte_stars(
+    crate::lineage::expand_cte_stars_for_dialect(
         &mut expression,
         mapping_schema.as_ref().map(|schema| schema as &dyn Schema),
+        Some(options.dialect),
     );
     let star_projections = star_projection_facts(
         &original_expression,
@@ -356,8 +358,8 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         Some(options.dialect),
     );
 
-    let scope = build_scope(&expression);
-    let original_scope = build_scope(&original_expression);
+    let scope = build_scope_for_dialect(&expression, &HashMap::new(), Some(options.dialect));
+    let original_scope = build_scope_for_dialect(&original_expression, &HashMap::new(), Some(options.dialect));
     let empty_schema = MappingSchema::with_dialect(options.dialect);
     let mut uncertain_columns = HashMap::new();
     column_uses::collect_uncertain_occurrences(
@@ -633,7 +635,7 @@ fn star_projection_facts(
     mapping_schema: Option<&MappingSchema>,
     dialect: DialectType,
 ) -> Vec<StarProjectionFact> {
-    let scope = build_scope(resolved);
+    let scope = build_scope_for_dialect(resolved, &HashMap::new(), Some(dialect));
     let ordered_sources = ordered_source_names_for_query(resolved);
 
     select_expressions_for_query(expression)
@@ -846,16 +848,6 @@ fn join_nullable_right(kind: JoinKind) -> bool {
 
 fn expression_source_name(expression: &Expression) -> Option<String> {
     expression_source_identifier(expression).map(|identifier| identifier.name.clone())
-}
-
-fn expression_source_identifier(expression: &Expression) -> Option<&Identifier> {
-    match expression {
-        Expression::Table(table) => Some(table.alias.as_ref().unwrap_or(&table.name)),
-        Expression::Subquery(subquery) => subquery.alias.as_ref(),
-        Expression::Alias(alias) => Some(&alias.alias),
-        Expression::Cte(cte) => Some(&cte.alias),
-        _ => None,
-    }
 }
 
 fn normalize_lookup_name(name: &str) -> String {
@@ -1177,7 +1169,7 @@ fn projection_fact(
             }
             references
         })
-        .unwrap_or_else(|| fallback_column_references(inner, scope));
+        .unwrap_or_else(|| fallback_column_references(inner, scope, dialect));
     if let Some(confidence) = expression_uncertainty(inner, nullability_context.uncertain_columns) {
         for reference in &mut upstream {
             reference.confidence = confidence;
@@ -1409,11 +1401,11 @@ fn transform_function_from_parts(
     literal_args: Vec<String>,
     args: Vec<&Expression>,
     scope: &Scope,
-    _dialect: DialectType,
+    dialect: DialectType,
 ) -> TransformFunctionFact {
     let column_args = dedupe_column_refs(
         args.into_iter()
-            .flat_map(|arg| fallback_column_references(arg, scope))
+            .flat_map(|arg| fallback_column_references(arg, scope, dialect))
             .collect(),
     );
 
@@ -2107,7 +2099,11 @@ fn lineage_node_table(node: &TraceNode) -> Option<String> {
     }
 }
 
-fn fallback_column_references(expression: &Expression, scope: &Scope) -> Vec<ColumnReferenceFact> {
+fn fallback_column_references(
+    expression: &Expression,
+    scope: &Scope,
+    dialect: DialectType,
+) -> Vec<ColumnReferenceFact> {
     let mut refs = Vec::new();
     let source_count = scope.sources.len();
     let single_source = if source_count == 1 {
@@ -2124,7 +2120,8 @@ fn fallback_column_references(expression: &Expression, scope: &Scope) -> Vec<Col
             let source = column
                 .table
                 .as_ref()
-                .and_then(|table| scope.sources.get(&table.name));
+                .and_then(|table| crate::scope::qualified_source_name(scope, table, Some(dialect)))
+                .and_then(|name| scope.sources.get(name));
             let (source_name, source_alias, source_kind, table, confidence) =
                 if let Some(table_identifier) = &column.table {
                     if let Some(source) = source {

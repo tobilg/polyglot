@@ -2065,6 +2065,67 @@ fn test_validate_with_schema_join_columns() {
 }
 
 #[test]
+fn clickhouse_prewhere_validates_filter_columns() {
+    let schema = base_schema();
+    for clause in ["PREWHERE", "WHERE"] {
+        for (column, valid) in [
+            ("id", true),
+            ("missing_column", false),
+            ("o.missing_column", false),
+        ] {
+            let sql = format!("SELECT id FROM orders o {clause} {column} > 0");
+            let result =
+                validate_with_schema(&sql, DialectType::ClickHouse, &schema, &Default::default());
+            assert_eq!(result.valid, valid, "{sql}: {:?}", result.errors);
+            if !valid {
+                assert!(result
+                    .errors
+                    .iter()
+                    .any(|e| e.code == validation_codes::E_UNKNOWN_COLUMN
+                        && e.message.contains("missing_column")));
+            }
+        }
+    }
+}
+
+#[test]
+fn spark_join_using_checks_both_inputs_in_join_order() {
+    let schema = base_schema();
+    for (tail, missing_sides) in [
+        ("JOIN orders o USING (id)", vec![]),
+        ("JOIN orders o USING (name)", vec!["right"]),
+        ("JOIN orders o USING (total)", vec!["left"]),
+        ("JOIN orders o USING (missing)", vec!["left", "right"]),
+        (
+            "JOIN orders o USING (total) JOIN orders b USING (id)",
+            vec!["left"],
+        ),
+        (
+            "JOIN orders o USING (id) JOIN orders b USING (total)",
+            vec![],
+        ),
+    ] {
+        let sql = format!("SELECT u.id FROM users u {tail}");
+        let result = validate_with_schema(&sql, DialectType::Spark, &schema, &Default::default());
+        let unknown: Vec<_> = result
+            .errors
+            .iter()
+            .filter(|error| error.code == validation_codes::E_UNKNOWN_COLUMN)
+            .collect();
+        assert_eq!(
+            result.valid,
+            missing_sides.is_empty(),
+            "{sql}: {:?}",
+            result.errors
+        );
+        assert_eq!(unknown.len(), missing_sides.len(), "{sql}: {unknown:?}");
+        for side in missing_sides {
+            assert!(unknown.iter().any(|error| error.message.contains(side)));
+        }
+    }
+}
+
+#[test]
 fn test_validate_with_schema_non_strict_is_warning() {
     let schema = base_schema();
     let opts = SchemaValidationOptions {

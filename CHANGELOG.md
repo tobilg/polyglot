@@ -4,6 +4,68 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.5] - 2026-12-06
+
+### Added
+
+- Query analysis reports which columns determine duplicate elimination. For
+  `SELECT DISTINCT a, b` it reports both projections. For `SELECT DISTINCT ON (k)`
+  it reports the key `k`. The TypeScript, Python, and Go SDKs expose the new
+  `distinct` context. Rust callers matching `ColumnUseContext` exhaustively
+  need to handle `Distinct`.
+  ([#583](https://github.com/tobilg/polyglot/issues/583))
+- Redshift query analysis recognizes PartiQL array iteration in `FROM`. In
+  `FROM s.t o, o.items f`, the value of `f` traces to `s.t.items`, including
+  through further iterations over nested arrays.
+  ([#582](https://github.com/tobilg/polyglot/issues/582))
+- Oracle parses and generates `DEFAULT ... ON CONVERSION ERROR` in `TO_DATE`,
+  `TO_TIMESTAMP`, and `TO_TIMESTAMP_TZ`, including calls with a format model
+  and a language parameter.
+  ([#589](https://github.com/tobilg/polyglot/issues/589))
+
+### Fixed
+
+- Transpiling deeply nested CTEs no longer overflows the stack while copying
+  the query for a transformation.
+  ([#554](https://github.com/tobilg/polyglot/issues/554))
+- Spark and Databricks schema validation checks that each `JOIN ... USING`
+  key exists on both sides of the join. ClickHouse schema validation also
+  checks column references in `PREWHERE`.
+  ([#569](https://github.com/tobilg/polyglot/issues/569), [#570](https://github.com/tobilg/polyglot/issues/570))
+- Lineage resolves qualified columns using the dialect’s identifier case rules.
+  Snowflake also distinguishes quoted and unquoted CTE names during
+  qualification, star expansion, and lineage tracing.
+  ([#573](https://github.com/tobilg/polyglot/issues/573), [#576](https://github.com/tobilg/polyglot/issues/576))
+- Tuple `IN` subqueries trace each compared output column. A correlated
+  reference in a scalar subquery’s projection resolves to the nearest
+  enclosing scope that declares its qualifier.
+  ([#574](https://github.com/tobilg/polyglot/issues/574), [#575](https://github.com/tobilg/polyglot/issues/575))
+- T-SQL accepts prefix projection aliases such as `SELECT [total] = a + b`,
+  `INSERT` with omitted `INTO`, joined deletes with `DELETE FROM target FROM ...`,
+  and `ALTER TABLE` statements that enable or disable constraints.
+  ([#577](https://github.com/tobilg/polyglot/issues/577), [#578](https://github.com/tobilg/polyglot/issues/578))
+- SQL Server `CREATE TABLE` preserves inline and table-level indexes, hash
+  index bucket counts, `MASKED WITH`, `ENCRYPTED WITH`, `ROWGUIDCOL`, and
+  `TEXTIMAGE_ON`.
+  ([#579](https://github.com/tobilg/polyglot/issues/579))
+- `CREATE TABLE` accepts Snowflake `CLUSTER BY` followed by `COMMENT` and
+  column masking policies, PostgreSQL `TABLESPACE` and `ON COMMIT DROP`,
+  Redshift `INTERLEAVED SORTKEY`, and Databricks table comments after
+  `PARTITIONED BY` or `TBLPROPERTIES`.
+  ([#580](https://github.com/tobilg/polyglot/issues/580))
+- T-SQL generation doubles embedded quotes in Unicode string literals, so
+  values such as `N'it''s'` round-trip correctly.
+  ([#581](https://github.com/tobilg/polyglot/issues/581))
+- Parenthesized column references such as `(explain + 1)` parse in dialects
+  that allow `explain` as an identifier.
+  ([#588](https://github.com/tobilg/polyglot/issues/588))
+- DuckDB generation preserves the parentheses in one-item `IN` and `NOT IN`
+  lists, keeping `a IN (b)` distinct from DuckDB’s containment test `a IN b`.
+  ([#587](https://github.com/tobilg/polyglot/pull/587))
+- DuckDB parses aggregate-local ordering in `LISTAGG(a, ',' ORDER BY b)`,
+  including when reparsing SQL generated from `STRING_AGG`.
+  ([#590](https://github.com/tobilg/polyglot/issues/590))
+
 ## [0.14.4] - 2026-11-23
 
 ### Added
@@ -2521,7 +2583,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
-[0.14.4]: https://github.com/tobilg/polyglot/compare/v0.14.3...main
+[0.14.5]: https://github.com/tobilg/polyglot/compare/v0.14.4...v0.14.5
+[0.14.4]: https://github.com/tobilg/polyglot/compare/v0.14.3...v0.14.4
 [0.14.3]: https://github.com/tobilg/polyglot/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/tobilg/polyglot/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/tobilg/polyglot/compare/v0.14.0...v0.14.1

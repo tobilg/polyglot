@@ -343,6 +343,7 @@ export type ColumnUseContext =
   | 'join'
   | 'filter'
   | 'group'
+  | 'distinct'
   | 'having'
   | 'qualify'
   | 'window_partition'

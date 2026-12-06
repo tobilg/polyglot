@@ -628,6 +628,7 @@ define_expression_subclasses!(
     RefreshTriggerProperty,
     UniqueKeyProperty,
     AggregateKeyProperty,
+    OracleConversion,
     OracleTableProperty,
     RollupProperty,
     PartitionBoundSpec,

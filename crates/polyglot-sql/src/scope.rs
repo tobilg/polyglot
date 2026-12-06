@@ -70,10 +70,68 @@ pub(crate) fn scope_query(expression: &Expression) -> &Expression {
     }
 }
 
+pub(crate) fn row_constructor_width(expression: &Expression) -> Option<usize> {
+    match scope_query(expression) {
+        Expression::Tuple(tuple) => Some(tuple.expressions.len()),
+        Expression::Function(f) if f.name.eq_ignore_ascii_case("ROW") => Some(f.args.len()),
+        _ => None,
+    }
+}
+
+pub(crate) fn expression_source_identifier(expression: &Expression) -> Option<&Identifier> {
+    match expression {
+        Expression::Table(table) => Some(table.alias.as_ref().unwrap_or(&table.name)),
+        Expression::Subquery(subquery) => subquery.alias.as_ref(),
+        Expression::Alias(alias) => Some(&alias.alias),
+        Expression::Cte(cte) => Some(&cte.alias),
+        _ => None,
+    }
+}
+
+/// Resolve a written qualifier against the identifiers declared by FROM/JOIN.
+pub(crate) fn qualified_source_name<'a>(
+    scope: &'a Scope,
+    qualifier: &Identifier,
+    dialect: Option<crate::DialectType>,
+) -> Option<&'a str> {
+    use crate::optimizer::normalize_identifiers::{
+        get_normalization_strategy, normalize_identifier,
+    };
+    let strategy = get_normalization_strategy(dialect);
+    let key = normalize_identifier(qualifier.clone(), strategy).name;
+    if let Expression::Select(select) = scope_query(&scope.expression) {
+        let mut exact_name_declared = false;
+        for binding in select
+            .from
+            .iter()
+            .flat_map(|from| &from.expressions)
+            .chain(select.joins.iter().map(|join| &join.this))
+            .filter_map(expression_source_identifier)
+        {
+            exact_name_declared |= binding.name == qualifier.name;
+            if normalize_identifier(binding.clone(), strategy).name == key {
+                return scope
+                    .sources
+                    .get_key_value(&binding.name)
+                    .map(|(name, _)| name.as_str());
+            }
+        }
+        if exact_name_declared {
+            return None;
+        }
+    }
+    // Virtual sources may have no corresponding relation identifier.
+    scope
+        .sources
+        .get_key_value(&qualifier.name)
+        .map(|(name, _)| name.as_str())
+}
+
 /// A lightweight resolution view containing only selected sources. CTE
 /// declarations remain available, but do not themselves cause ambiguity.
 pub(crate) fn selected_reference_scope(scope: &Scope) -> Scope {
     let mut selected = Scope::new(scope_query(&scope.expression).clone());
+    selected.dialect = scope.dialect;
     selected.cte_sources = scope.cte_sources.clone();
     selected.sources = selected_reference_sources(scope)
         .into_iter()
@@ -153,6 +211,7 @@ pub struct ColumnRef {
 /// Scopes can be nested (subqueries, CTEs, derived tables) and form a tree.
 #[derive(Debug, Clone)]
 pub struct Scope {
+    dialect: Option<crate::DialectType>,
     /// The expression at the root of this scope
     pub expression: Expression,
 
@@ -212,6 +271,7 @@ impl Scope {
     pub fn new(expression: Expression) -> Self {
         Self {
             expression,
+            dialect: None,
             scope_type: ScopeType::Root,
             sources: HashMap::new(),
             lateral_sources: HashMap::new(),
@@ -229,6 +289,17 @@ impl Scope {
             columns_cache: None,
             external_columns_cache: None,
         }
+    }
+
+    pub(crate) fn lookup_cte(&self, name: &Identifier) -> Option<&SourceInfo> {
+        let key = cte_binding_key(name, self.dialect);
+        self.cte_sources.get(&key).or_else(|| {
+            if self.dialect == Some(crate::DialectType::Snowflake) {
+                return None;
+            }
+            self.cte_sources.iter().find(|(name, _)| name.eq_ignore_ascii_case(&key))
+                .map(|(_, source)| source)
+        })
     }
 
     /// Create a child scope branching from this one
@@ -251,6 +322,7 @@ impl Scope {
 
         Self {
             expression,
+            dialect: self.dialect,
             scope_type,
             sources: sources.unwrap_or_default(),
             lateral_sources: lateral_sources.unwrap_or_default(),
@@ -326,7 +398,11 @@ impl Scope {
     /// Add a CTE source to this scope
     pub fn add_cte_source(&mut self, name: String, expression: Expression) {
         let info = SourceInfo::new(expression, true, SourceKind::Cte);
-        self.cte_sources.insert(name.clone(), info.clone());
+        let key = match &info.expression {
+            Expression::Cte(cte) => cte_binding_key(&cte.alias, self.dialect),
+            _ => name.clone(),
+        };
+        self.cte_sources.insert(key, info.clone());
         self.sources.insert(name, info);
         self.clear_cache();
     }
@@ -527,6 +603,9 @@ fn collect_columns(expr: &Expression, columns: &mut Vec<ColumnRef>) {
                     collect_columns(match_condition, columns);
                 }
             }
+            if let Some(prewhere) = &select.prewhere {
+                collect_columns(prewhere, columns);
+            }
             // Collect from WHERE
             if let Some(where_clause) = &select.where_clause {
                 collect_columns(&where_clause.this, columns);
@@ -669,7 +748,16 @@ pub(crate) fn build_scope_with_ctes(
     expression: &Expression,
     ctes: &HashMap<String, SourceInfo>,
 ) -> Scope {
+    build_scope_for_dialect(expression, ctes, None)
+}
+
+pub(crate) fn build_scope_for_dialect(
+    expression: &Expression,
+    ctes: &HashMap<String, SourceInfo>,
+    dialect: Option<crate::DialectType>,
+) -> Scope {
     let mut root = Scope::new(expression.clone());
+    root.dialect = dialect;
     root.cte_sources = ctes.clone();
     build_scope_impl(expression, &mut root);
     root
@@ -782,6 +870,14 @@ fn build_scope_impl(expression: &Expression, current_scope: &mut Scope) {
     }
 }
 
+pub(crate) fn cte_binding_key(name: &Identifier, dialect: Option<crate::DialectType>) -> String {
+    if dialect == Some(crate::DialectType::Snowflake) {
+        crate::set_operation::identifier_key(name, dialect)
+    } else {
+        name.name.clone()
+    }
+}
+
 fn process_ctes(with: &crate::expressions::With, current_scope: &mut Scope) {
     for cte in &with.ctes {
         let cte_name = cte.alias.name.clone();
@@ -871,14 +967,46 @@ fn add_table_to_scope(
                 .as_ref()
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| table.name.name.clone());
+            // A Redshift FROM path rooted in an earlier range variable iterates
+            // over that variable's SUPER value just like an explicit UNNEST.
+            if scope.dialect == Some(crate::DialectType::Redshift) {
+                if let Some(root) = table.catalog.as_ref().or(table.schema.as_ref()) {
+                    if let Some(binding) = qualified_source_name(scope, root, scope.dialect)
+                        .filter(|binding| preceding_sources.contains(*binding))
+                    {
+                        let column = if scope.sources[binding].kind == SourceKind::Virtual {
+                            root.clone()
+                        } else {
+                            table
+                                .catalog
+                                .as_ref()
+                                .and(table.schema.as_ref())
+                                .unwrap_or(&table.name)
+                                .clone()
+                        };
+                        let input = Expression::Column(Box::new(crate::expressions::Column {
+                            table: Some(root.clone()),
+                            name: column,
+                            join_mark: false,
+                            trailing_comments: Vec::new(),
+                            span: table.span,
+                            inferred_type: None,
+                        }));
+                        let unnest = Expression::Unnest(Box::new(crate::expressions::UnnestFunc {
+                            this: input,
+                            expressions: Vec::new(),
+                            with_ordinality: false,
+                            alias: Some(table.alias.as_ref().unwrap_or(&table.name).clone()),
+                            offset_alias: None,
+                            inferred_type: None,
+                        }));
+                        scope.add_virtual_source(name.clone(), unnest);
+                        return Some(name);
+                    }
+                }
+            }
             let cte_source = if table.schema.is_none() && table.catalog.is_none() {
-                scope.cte_sources.get(&table.name.name).or_else(|| {
-                    scope
-                        .cte_sources
-                        .iter()
-                        .find(|(cte_name, _)| cte_name.eq_ignore_ascii_case(&table.name.name))
-                        .map(|(_, source)| source)
-                })
+                scope.lookup_cte(&table.name)
             } else {
                 None
             };
@@ -1342,6 +1470,9 @@ impl<'a> WalkInScopeIter<'a> {
                     if let Some(condition) = &join.match_condition {
                         children.push(condition);
                     }
+                }
+                if let Some(prewhere) = &select.prewhere {
+                    children.push(prewhere);
                 }
                 // Walk WHERE
                 if let Some(where_clause) = &select.where_clause {
