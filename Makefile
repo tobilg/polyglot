@@ -352,11 +352,13 @@ test-rust-ci-core:
 test-rust-ci-release-fixtures:
 	RUST_MIN_STACK=16777216 $(MAKE) test-rust-verify-release
 
+# The Go integration job consumes this shared library from the same run.
+test-rust-ci-bindings: export CARGO_PROFILE_DEV_DEBUG ?= 0
 test-rust-ci-bindings:
 	cargo test -p polyglot-sql-wasm --lib -- --nocapture
 	@$(MAKE) test-rust-wasi
 	@$(MAKE) test-ffi
-	@$(MAKE) build-ffi
+	cargo build -p polyglot-sql-ffi
 
 test-rust-ci-feature-gates:
 	@$(MAKE) test-rust-feature-gates

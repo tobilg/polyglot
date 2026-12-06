@@ -100,7 +100,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rust-ci-ffi-linux-x86_64
-          path: target/ffi_release/libpolyglot_sql_ffi.so
+          path: target/debug/libpolyglot_sql_ffi.so
           if-no-files-found: error
           retention-days: 7
 
@@ -241,10 +241,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: rust-ci-ffi-linux-x86_64
-          path: target/ffi_release/
+          path: target/debug/
 
       - name: Go SDK integration tests
-        run: cd packages/go && POLYGLOT_SQL_FFI_PATH="../../target/ffi_release/libpolyglot_sql_ffi.so" go test ./...
+        run: cd packages/go && POLYGLOT_SQL_FFI_PATH="../../target/debug/libpolyglot_sql_ffi.so" go test ./...
 
   sdk-build:
     needs: rust-test
