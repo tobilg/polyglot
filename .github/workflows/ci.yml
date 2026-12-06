@@ -279,11 +279,13 @@ jobs:
       - name: Clean WASM crate artifacts
         run: cargo clean -p polyglot-sql-wasm
 
+      - name: Generate TypeScript bindings
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: make generate-bindings
+
       - name: Build WASM
         run: cd packages/sdk && pnpm run build:wasm
-
-      - name: Generate TypeScript bindings
-        run: make generate-bindings
 
       - name: Build SDK
         run: cd packages/sdk && pnpm run build
