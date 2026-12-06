@@ -297,7 +297,9 @@ impl Scope {
             if self.dialect == Some(crate::DialectType::Snowflake) {
                 return None;
             }
-            self.cte_sources.iter().find(|(name, _)| name.eq_ignore_ascii_case(&key))
+            self.cte_sources
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&key))
                 .map(|(_, source)| source)
         })
     }

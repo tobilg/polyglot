@@ -380,7 +380,10 @@ impl<'schema> Collector<'schema> {
             }
             if let Expression::In(predicate) = node {
                 if let Some(query) = &predicate.query {
-                    pending.push((query, crate::scope::row_constructor_width(&predicate.this).unwrap_or(1)));
+                    pending.push((
+                        query,
+                        crate::scope::row_constructor_width(&predicate.this).unwrap_or(1),
+                    ));
                     pending.push((&predicate.this, 1));
                     continue;
                 }
@@ -492,9 +495,10 @@ impl<'schema> Collector<'schema> {
             let mut resolver = Resolver::new(&owner.selected, self.schema, false);
             if let Some(qualifier) = &column.table {
                 let Some(source) = crate::scope::qualified_source_name(
-                    &owner.selected, qualifier, Some(self.dialect)
-                )
-                else {
+                    &owner.selected,
+                    qualifier,
+                    Some(self.dialect),
+                ) else {
                     continue;
                 };
                 let columns = resolver.get_source_columns(source).unwrap_or_default();

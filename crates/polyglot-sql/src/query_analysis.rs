@@ -12,7 +12,9 @@ use crate::lineage::{ScopedLineage, TraceNode};
 use crate::optimizer::annotate_types::annotate_types;
 use crate::optimizer::qualify_schema_aware_expression;
 use crate::schema::{MappingSchema, Schema};
-use crate::scope::{build_scope_for_dialect, expression_source_identifier, Scope, SourceInfo, SourceKind};
+use crate::scope::{
+    build_scope_for_dialect, expression_source_identifier, Scope, SourceInfo, SourceKind,
+};
 use crate::traversal::{
     contains_aggregate, is_aggregate, is_arithmetic, is_comparison, is_logical, ExpressionWalk,
 };
@@ -359,7 +361,8 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
     );
 
     let scope = build_scope_for_dialect(&expression, &HashMap::new(), Some(options.dialect));
-    let original_scope = build_scope_for_dialect(&original_expression, &HashMap::new(), Some(options.dialect));
+    let original_scope =
+        build_scope_for_dialect(&original_expression, &HashMap::new(), Some(options.dialect));
     let empty_schema = MappingSchema::with_dialect(options.dialect);
     let mut uncertain_columns = HashMap::new();
     column_uses::collect_uncertain_occurrences(

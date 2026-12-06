@@ -2440,14 +2440,21 @@ mod tsql_fabric_regressions {
     fn tsql_prefix_alias_is_part_of_the_parsed_projection() {
         for dialect in [DialectType::TSQL, DialectType::Fabric] {
             let Expression::Select(select) = polyglot_sql::parse_one(
-                "SELECT total = a + 1, [grand total] = b, @v = c FROM t WHERE a = b", dialect,
-            ).unwrap() else { panic!("expected SELECT") };
+                "SELECT total = a + 1, [grand total] = b, @v = c FROM t WHERE a = b",
+                dialect,
+            )
+            .unwrap() else {
+                panic!("expected SELECT")
+            };
             assert!(matches!(&select.expressions[0], Expression::Alias(alias)
                 if alias.alias.name == "total" && matches!(alias.this, Expression::Add(_))));
             assert!(matches!(&select.expressions[1], Expression::Alias(alias)
                 if alias.alias.name == "grand total" && alias.alias.quoted));
             assert!(!matches!(&select.expressions[2], Expression::Alias(_)));
-            assert!(matches!(select.where_clause.unwrap().this, Expression::Eq(_)));
+            assert!(matches!(
+                select.where_clause.unwrap().this,
+                Expression::Eq(_)
+            ));
         }
     }
 
@@ -2455,11 +2462,26 @@ mod tsql_fabric_regressions {
     fn tsql_optional_dml_keywords_and_constraint_state_round_trip() {
         let dialect = Dialect::get(DialectType::TSQL);
         for (sql, expected) in [
-            ("INSERT t (k, a) SELECT k, x FROM u", "INSERT INTO t (k, a) SELECT k, x FROM u"),
-            ("DELETE FROM t FROM t JOIN u ON t.k = u.k", "DELETE t FROM t JOIN u ON t.k = u.k"),
-            ("ALTER TABLE t NOCHECK CONSTRAINT ck_a", "ALTER TABLE t NOCHECK CONSTRAINT ck_a"),
-            ("ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck_a, [ck b]", "ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck_a, [ck b]"),
-            ("ALTER TABLE t CHECK CONSTRAINT ALL", "ALTER TABLE t CHECK CONSTRAINT ALL"),
+            (
+                "INSERT t (k, a) SELECT k, x FROM u",
+                "INSERT INTO t (k, a) SELECT k, x FROM u",
+            ),
+            (
+                "DELETE FROM t FROM t JOIN u ON t.k = u.k",
+                "DELETE t FROM t JOIN u ON t.k = u.k",
+            ),
+            (
+                "ALTER TABLE t NOCHECK CONSTRAINT ck_a",
+                "ALTER TABLE t NOCHECK CONSTRAINT ck_a",
+            ),
+            (
+                "ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck_a, [ck b]",
+                "ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck_a, [ck b]",
+            ),
+            (
+                "ALTER TABLE t CHECK CONSTRAINT ALL",
+                "ALTER TABLE t CHECK CONSTRAINT ALL",
+            ),
         ] {
             let ast = polyglot_sql::parse_one(sql, DialectType::TSQL).unwrap();
             let rendered = dialect.generate(&ast).unwrap();
@@ -7318,11 +7340,16 @@ fn parenthesized_explain_column() {
 #[test]
 fn oracle_temporal_conversion_default() {
     for name in ["TO_DATE", "TO_TIMESTAMP", "TO_TIMESTAMP_TZ"] {
-        for args in ["a DEFAULT NULL ON CONVERSION ERROR",
-                     "a DEFAULT fallback ON CONVERSION ERROR, 'YYYY'",
-                     "NVL(a, b) DEFAULT NULL ON CONVERSION ERROR, 'YYYY', 'NLS_DATE_LANGUAGE = American'"] {
+        for args in [
+            "a DEFAULT NULL ON CONVERSION ERROR",
+            "a DEFAULT fallback ON CONVERSION ERROR, 'YYYY'",
+            "NVL(a, b) DEFAULT NULL ON CONVERSION ERROR, 'YYYY', 'NLS_DATE_LANGUAGE = American'",
+        ] {
             let sql = format!("SELECT {name}({args}) FROM t");
-            assert_eq!(transpile(&sql, DialectType::Oracle, DialectType::Oracle), sql);
+            assert_eq!(
+                transpile(&sql, DialectType::Oracle, DialectType::Oracle),
+                sql
+            );
         }
         let invalid = format!("SELECT {name}(a DEFAULT NULL ON ERROR) FROM t");
         assert!(Dialect::get(DialectType::Oracle).parse(&invalid).is_err());

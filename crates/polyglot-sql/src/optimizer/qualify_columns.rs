@@ -13,7 +13,8 @@ use crate::expressions::{
 use crate::resolver::{Resolver, ResolverError};
 use crate::schema::{normalize_name, Schema};
 use crate::scope::{
-    build_scope_for_dialect, selected_reference_scope, traverse_scope, Scope, SourceInfo, SourceKind,
+    build_scope_for_dialect, selected_reference_scope, traverse_scope, Scope, SourceInfo,
+    SourceKind,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -240,8 +241,9 @@ fn qualify_query_inner(
             let name = crate::scope::cte_binding_key(&cte.alias, dialect);
             if with.recursive {
                 ctes.retain(|existing, _| {
-                    dialect == Some(DialectType::Snowflake) || normalize_name(existing, dialect, true, true)
-                        != normalize_name(&name, dialect, true, true)
+                    dialect == Some(DialectType::Snowflake)
+                        || normalize_name(existing, dialect, true, true)
+                            != normalize_name(&name, dialect, true, true)
                 });
                 ctes.insert(
                     name.clone(),
@@ -256,8 +258,9 @@ fn qualify_query_inner(
             // reference a genuinely enclosing correlated query.
             cte.this = qualify_nested_queries(cte.this.clone(), schema, options, &ctes, outer)?;
             ctes.retain(|existing, _| {
-                dialect == Some(DialectType::Snowflake) || normalize_name(existing, dialect, true, true)
-                    != normalize_name(&name, dialect, true, true)
+                dialect == Some(DialectType::Snowflake)
+                    || normalize_name(existing, dialect, true, true)
+                        != normalize_name(&name, dialect, true, true)
             });
             ctes.insert(
                 name,
@@ -281,7 +284,8 @@ fn qualify_query_inner(
                 if is_lateral_source(&source) {
                     visible_outer.push(selected_reference_scope(&build_scope_for_dialect(
                         &Expression::Select(select.clone()),
-                        &ctes, dialect,
+                        &ctes,
+                        dialect,
                     )));
                 }
                 let qualified =
@@ -302,7 +306,8 @@ fn qualify_query_inner(
             {
                 visible_outer.push(selected_reference_scope(&build_scope_for_dialect(
                     &Expression::Select(select.clone()),
-                    &ctes, dialect,
+                    &ctes,
+                    dialect,
                 )));
             }
             join.this = qualify_nested_queries(join.this, schema, options, &ctes, &visible_outer)?;

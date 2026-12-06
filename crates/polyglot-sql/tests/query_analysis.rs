@@ -1021,9 +1021,12 @@ fn analyze_query_column_uses_include_scalar_predicate_inputs_but_not_exists_outp
         "SELECT 1 FROM orders o WHERE (o.id, o.user_id) IN (SELECT c.id, c.name FROM customers c)",
         true,
     );
-    let columns: Vec<_> = analysis.column_uses[0].references.iter()
+    let columns: Vec<_> = analysis.column_uses[0]
+        .references
+        .iter()
         .filter(|usage| usage.reference.table.as_deref() == Some("customers"))
-        .map(|usage| usage.reference.column.as_str()).collect();
+        .map(|usage| usage.reference.column.as_str())
+        .collect();
     assert_eq!(columns, ["id", "name"]);
     let analysis = column_use_analysis(
         "SELECT 1 FROM orders o WHERE EXISTS (SELECT c.name FROM customers c WHERE c.id = o.id)",

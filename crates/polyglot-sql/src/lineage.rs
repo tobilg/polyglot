@@ -659,7 +659,11 @@ fn query_with_mut(expr: &mut Expression) -> Option<&mut With> {
 ///
 /// This is used to identify recursive CTEs whose self-reference commonly lives
 /// in a non-leftmost set-operation branch.
-fn query_references_source(expr: &Expression, source_name: &str, dialect: Option<DialectType>) -> bool {
+fn query_references_source(
+    expr: &Expression,
+    source_name: &str,
+    dialect: Option<DialectType>,
+) -> bool {
     let mut stack = vec![expr];
 
     while let Some(current) = stack.pop() {
@@ -777,7 +781,9 @@ fn rewrite_stars_in_select(
             Expression::Star(star) => {
                 let qual = star.table.as_ref();
                 let expanded = (!star.has_except_pattern())
-                    .then(|| expand_star_from_sources(qual, &sources, resolved_ctes, schema, dialect))
+                    .then(|| {
+                        expand_star_from_sources(qual, &sources, resolved_ctes, schema, dialect)
+                    })
                     .flatten();
                 if let Some(expanded) = expanded {
                     for (src_alias, col_name) in &expanded {
@@ -842,7 +848,11 @@ fn expand_star_from_sources(
         // Qualified star: table.*
         let qual_normalized = cte_lookup_key(qual, dialect);
         for src in sources {
-            let alias = if src.alias_quoted { Identifier::quoted(&src.alias) } else { Identifier::new(&src.alias) };
+            let alias = if src.alias_quoted {
+                Identifier::quoted(&src.alias)
+            } else {
+                Identifier::new(&src.alias)
+            };
             if cte_lookup_key(&alias, dialect) == qual_normalized {
                 if src.transforms_columns {
                     return None;
@@ -1106,8 +1116,10 @@ fn get_select_sources(select: &Select, dialect: Option<DialectType>) -> Vec<Sour
         }
     }
     for lateral_view in &select.lateral_views {
-        if let Some(info) = extract_source(&Expression::LateralView(Box::new(lateral_view.clone())), dialect)
-        {
+        if let Some(info) = extract_source(
+            &Expression::LateralView(Box::new(lateral_view.clone())),
+            dialect,
+        ) {
             sources.push(info);
         }
     }
@@ -1776,7 +1788,9 @@ fn query_expressions_in_scope(expr: &Expression) -> Vec<(&Expression, usize)> {
             let key = query as *const Expression as usize;
             if seen.insert(key) {
                 let width = match node {
-                    Expression::In(predicate) => crate::scope::row_constructor_width(&predicate.this).unwrap_or(1),
+                    Expression::In(predicate) => {
+                        crate::scope::row_constructor_width(&predicate.this).unwrap_or(1)
+                    }
                     _ => 1,
                 };
                 queries.push((query, width));
@@ -2076,12 +2090,12 @@ fn resolve_qualified_column(
     let (scope_id, table) = match table {
         SourceQualifier::Bound(name) => (scope_id, name),
         SourceQualifier::Written(identifier) => {
-            let owner = std::iter::successors(Some(scope_id), |id| {
-                context.indexed(*id).correlation_parent
-            }).find_map(|id| {
-                crate::scope::qualified_source_name(context.scope(id), identifier, dialect)
-                    .map(|name| (id, name))
-            });
+            let owner =
+                std::iter::successors(Some(scope_id), |id| context.indexed(*id).correlation_parent)
+                    .find_map(|id| {
+                        crate::scope::qualified_source_name(context.scope(id), identifier, dialect)
+                            .map(|name| (id, name))
+                    });
             match owner {
                 Some(binding) => binding,
                 None if context.conservative => {
@@ -2143,21 +2157,37 @@ fn resolve_qualified_column(
     // Check if table is a CTE reference — check both the current scope's cte_sources
     // and ancestor CTE scopes (for sibling CTEs in parent WITH clauses).
     let is_cte = scope.sources.get(table).map_or_else(
-        || scope.cte_sources.contains_key(effective_table)
-            || all_cte_scopes.iter().any(|id| matches!(&context.scope(*id).expression,
-                Expression::Cte(cte) if cte.alias.name == effective_table)),
+        || {
+            scope.cte_sources.contains_key(effective_table)
+                || all_cte_scopes.iter().any(|id| {
+                    matches!(&context.scope(*id).expression,
+                Expression::Cte(cte) if cte.alias.name == effective_table)
+                })
+        },
         |source| source.kind == SourceKind::Cte,
     );
     if is_cte {
-        let binding = scope.sources.get(table).and_then(|source| match &source.expression {
-            Expression::Cte(cte) => Some(&cte.alias),
-            _ => None,
-        });
-        let child_scope = binding.and_then(|alias| {
-            context.indexed(scope_id).cte_scopes.iter().chain(all_cte_scopes).copied()
-                .find(|id| matches!(&context.scope(*id).expression,
-                    Expression::Cte(cte) if cte.alias == *alias))
-        }).or_else(|| find_child_scope_in(context, all_cte_scopes, scope_id, effective_table));
+        let binding = scope
+            .sources
+            .get(table)
+            .and_then(|source| match &source.expression {
+                Expression::Cte(cte) => Some(&cte.alias),
+                _ => None,
+            });
+        let child_scope = binding
+            .and_then(|alias| {
+                context
+                    .indexed(scope_id)
+                    .cte_scopes
+                    .iter()
+                    .chain(all_cte_scopes)
+                    .copied()
+                    .find(|id| {
+                        matches!(&context.scope(*id).expression,
+                    Expression::Cte(cte) if cte.alias == *alias)
+                    })
+            })
+            .or_else(|| find_child_scope_in(context, all_cte_scopes, scope_id, effective_table));
         if let Some(child_scope_id) = child_scope {
             if let Some(child) = trace_cte_column(
                 context,

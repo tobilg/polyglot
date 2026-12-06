@@ -12394,7 +12394,11 @@ impl Generator {
             }
             AlterTableAction::Force => self.write_keyword("FORCE"),
             AlterTableAction::CheckConstraints { enabled, names } => {
-                self.write_keyword(if *enabled { "CHECK CONSTRAINT" } else { "NOCHECK CONSTRAINT" });
+                self.write_keyword(if *enabled {
+                    "CHECK CONSTRAINT"
+                } else {
+                    "NOCHECK CONSTRAINT"
+                });
                 self.write_space();
                 if names.is_empty() {
                     self.write_keyword("ALL");

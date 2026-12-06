@@ -903,15 +903,31 @@ fn scalar_subquery_projection_uses_nearest_qualifier_binding() {
         {"schema": "s", "name": "u", "columns": [{"name": "x", "type": "INT"}, {"name": "k", "type": "INT"}]}
     ]})).unwrap();
     for (inner, expected) in [
-        ("SELECT t.b + MAX(u.x) FROM s.u u WHERE u.k = t.k", vec![("s.t", "B"), ("s.u", "X")]),
+        (
+            "SELECT t.b + MAX(u.x) FROM s.u u WHERE u.k = t.k",
+            vec![("s.t", "B"), ("s.u", "X")],
+        ),
         ("SELECT MAX(t.x) FROM s.u t", vec![("s.u", "X")]),
     ] {
         let sql = format!("SELECT ({inner}) AS m FROM s.t t");
-        let analysis = analyze_query(&sql, AnalyzeQueryOptions {
-            dialect: DialectType::Snowflake, schema: Some(schema.clone()), ..Default::default()
-        }).unwrap();
-        let mut sources: Vec<_> = analysis.projections[0].upstream.iter()
-            .map(|reference| (reference.table.as_deref().unwrap_or(""), reference.column.as_str()))
+        let analysis = analyze_query(
+            &sql,
+            AnalyzeQueryOptions {
+                dialect: DialectType::Snowflake,
+                schema: Some(schema.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut sources: Vec<_> = analysis.projections[0]
+            .upstream
+            .iter()
+            .map(|reference| {
+                (
+                    reference.table.as_deref().unwrap_or(""),
+                    reference.column.as_str(),
+                )
+            })
             .collect();
         sources.sort();
         assert_eq!(sources, expected, "{sql}");

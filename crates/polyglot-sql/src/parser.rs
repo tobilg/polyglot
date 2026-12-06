@@ -3835,14 +3835,23 @@ impl Parser {
                 // Capture leading comments from the first token before parsing
                 // These are comments on a separate line before the expression
                 let leading_comments = self.current_leading_comments().to_vec();
-                let expr = if matches!(self.config.dialect, Some(DialectType::TSQL | DialectType::Fabric))
-                    && self.check_next(TokenType::Eq)
-                    && (self.is_identifier_token() || self.is_safe_keyword_as_identifier() || self.check(TokenType::String))
-                    && (matches!(self.peek().token_type, TokenType::QuotedIdentifier | TokenType::String)
-                        || !self.peek_text().starts_with('@'))
+                let expr = if matches!(
+                    self.config.dialect,
+                    Some(DialectType::TSQL | DialectType::Fabric)
+                ) && self.check_next(TokenType::Eq)
+                    && (self.is_identifier_token()
+                        || self.is_safe_keyword_as_identifier()
+                        || self.check(TokenType::String))
+                    && (matches!(
+                        self.peek().token_type,
+                        TokenType::QuotedIdentifier | TokenType::String
+                    ) || !self.peek_text().starts_with('@'))
                 {
                     let token = self.advance()?;
-                    let quoted = matches!(token.token_type, TokenType::QuotedIdentifier | TokenType::String);
+                    let quoted = matches!(
+                        token.token_type,
+                        TokenType::QuotedIdentifier | TokenType::String
+                    );
                     let alias = Self::identifier_from_token(token, quoted);
                     self.skip(); // =
                     Expression::Alias(Box::new(Alias::new(self.parse_expression()?, alias)))
@@ -12736,7 +12745,10 @@ impl Parser {
             self.match_token(TokenType::Into);
             self.match_token(TokenType::Table);
         } else {
-            if matches!(self.config.dialect, Some(crate::DialectType::TSQL | crate::DialectType::Fabric)) {
+            if matches!(
+                self.config.dialect,
+                Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+            ) {
                 self.match_token(TokenType::Into);
             } else {
                 self.expect(TokenType::Into)?;
@@ -14035,8 +14047,12 @@ impl Parser {
         self.parse_tsql_target_hints(&mut table)?;
 
         // SQL Server allows FROM before the target as well as before the joined sources.
-        if _has_from && tables.is_empty()
-            && matches!(self.config.dialect, Some(crate::DialectType::TSQL | crate::DialectType::Fabric))
+        if _has_from
+            && tables.is_empty()
+            && matches!(
+                self.config.dialect,
+                Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+            )
         {
             if self.match_token(TokenType::Output) {
                 early_output = Some(self.parse_output_clause()?);
@@ -22607,8 +22623,10 @@ impl Parser {
 
     /// Parse ALTER TABLE action
     fn parse_alter_action(&mut self) -> Result<AlterTableAction> {
-        if matches!(self.config.dialect, Some(crate::DialectType::TSQL | crate::DialectType::Fabric))
-            && (self.check(TokenType::Check) || self.check_identifier("NOCHECK"))
+        if matches!(
+            self.config.dialect,
+            Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+        ) && (self.check(TokenType::Check) || self.check_identifier("NOCHECK"))
         {
             let enabled = self.check(TokenType::Check);
             self.skip();
