@@ -4179,6 +4179,37 @@ pub(super) fn prepare_source_formats(
     source: DialectType,
     target: DialectType,
 ) -> Result<Expression> {
+    if source == DialectType::MySQL
+        && matches!(
+            target,
+            DialectType::PostgreSQL | DialectType::Redshift | DialectType::Materialize
+        )
+    {
+        // TO_CHAR takes PostgreSQL patterns, not MySQL ones; the generator
+        // converts a strftime format when it writes TimeToStr.
+        return transform_recursive(expr, &|e| {
+            if let Expression::Function(f) = &e {
+                if f.qualified_name.is_empty()
+                    && f.args.len() == 2
+                    && f.name.eq_ignore_ascii_case("DATE_FORMAT")
+                {
+                    if let Expression::Literal(l) = &f.args[1] {
+                        if let Literal::String(format) = l.as_ref() {
+                            return Ok(Expression::TimeToStr(Box::new(
+                                crate::expressions::TimeToStr {
+                                    this: Box::new(f.args[0].clone()),
+                                    format: temporal::source_format_to_strftime(format, source),
+                                    culture: None,
+                                    zone: None,
+                                },
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(e)
+        });
+    }
     if target != DialectType::DuckDB
         || !matches!(
             source,

@@ -314,6 +314,7 @@ test-rust-verify-core:
 	@cargo test -p polyglot-sql --test oracle_flashback
 	@cargo test -p polyglot-sql --test spark_date_trunc_regression
 	@cargo test -p polyglot-sql --test duckdb_single_item_in
+	@cargo test -p polyglot-sql --test mysql_date_format_postgres
 	@echo ""
 	@echo "=== Generic identity tests ==="
 	@cargo test --test sqlglot_identity test_sqlglot_identity_all -p polyglot-sql -- --nocapture
