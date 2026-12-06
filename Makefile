@@ -57,7 +57,7 @@ help:
 	@echo "  make test-rust-verify    - Check benchmarks and run full Rust verification incl. FFI"
 	@echo "  make test-rust-ci-core   - CI core/debug suite, including the standalone example"
 	@echo "  make test-rust-ci-release-fixtures - CI pretty-print and ClickHouse release tests"
-	@echo "  make test-rust-ci-bindings - CI WASM/FFI tests and FFI release build"
+	@echo "  make test-rust-ci-bindings - CI WASM/WASI/FFI tests and Go integration library"
 	@echo "  make test-rust-ci-feature-gates - CI capability and single-dialect WASM checks"
 	@echo ""
 	@echo "  SQLGlot Fixture Tests:"

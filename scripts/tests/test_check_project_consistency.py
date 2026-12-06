@@ -307,7 +307,11 @@ class RustCiConsistencyTests(unittest.TestCase):
                 self.assertEqual(len(re.findall(rf"--test {target}(?: |$)", ci, re.M)), 1)
         self.assertIn("cargo check --manifest-path examples/rust/Cargo.toml", ci)
         self.assertIn("cargo test -p polyglot-sql-wasm --lib -- --nocapture", ci)
-        self.assertIn("cargo build -p polyglot-sql-ffi --profile ffi_release", ci)
+        self.assertIn("cargo build -p polyglot-sql-ffi", commands(ci))
+        self.assertIn(
+            "cargo build -p polyglot-sql-ffi --profile ffi_release",
+            commands(self._make_plan("build-ffi")),
+        )
 
     def test_release_suite_preserves_stack_and_profile(self):
         plan = self._make_plan("test-rust-ci-release-fixtures")
