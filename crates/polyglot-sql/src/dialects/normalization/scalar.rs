@@ -5160,7 +5160,12 @@ pub(super) fn rewrite(
                         }
                         // DATEDIFF(unit, start, end) - 3-arg form
                         // SQLite uses DATEDIFF(date1, date2, unit_string) instead
-                        "DATEDIFF" if f.args.len() == 3 => {
+                        name @ ("DATEDIFF" | "DATE_DIFF" | "DATEDIFF_BIG")
+                            if f.args.len() == 3
+                                && (name == "DATEDIFF"
+                                    || source == DialectType::SQLite
+                                    || target == DialectType::SQLite) =>
+                        {
                             let mut args = f.args;
                             // SQLite source: args = (date1, date2, unit_string)
                             // Standard source: args = (unit, start, end)
@@ -5272,7 +5277,7 @@ pub(super) fn rewrite(
                                     // For other targets, remap to standard (unit, start, end) form
                                     let unit_ident =
                                         Expression::Identifier(Identifier::new(&unit_s));
-                                    (unit_ident, date1, date2, unit_s)
+                                    (unit_ident, date2, date1, unit_s)
                                 } else {
                                     let arg0 = args.remove(0);
                                     let arg1 = args.remove(0);
@@ -5280,6 +5285,10 @@ pub(super) fn rewrite(
                                     let unit_s = temporal::get_unit_str_static(&arg0);
                                     (arg0, arg1, arg2, unit_s)
                                 };
+
+                            if target == DialectType::SQLite {
+                                return sqlite_date_difference(&unit_str, arg1, arg2);
+                            }
 
                             // For Hive/Spark source, string literal dates need to be cast
                             // Note: Databricks is excluded - it handles string args like standard SQL
@@ -13110,6 +13119,10 @@ pub(super) fn normalize_bigquery_function(
             let unit_expr = args.remove(0);
             let unit_str = get_unit_str(&unit_expr);
 
+            if target == DialectType::SQLite {
+                return sqlite_date_difference(&unit_str, date2, date1);
+            }
+
             if matches!(target, DialectType::BigQuery) {
                 // BigQuery -> BigQuery: just uppercase the unit, normalize WEEK(SUNDAY) -> WEEK
                 let norm_unit = if unit_str == "WEEK(SUNDAY)" {
@@ -18461,4 +18474,84 @@ pub(super) fn duckdb_strftime_format_first(first: &Expression, second: &Expressi
                 || (is_constant_text(first) && !is_constant_text(second))
         }
     }
+}
+
+/// Map each operand to the integer index of its calendar period before subtraction.
+fn sqlite_date_difference(unit: &str, start: Expression, end: Expression) -> Result<Expression> {
+    use crate::expressions::{BinaryOp, Paren};
+    let call = |name: &str, args| Expression::Function(Box::new(Function::new(name, args)));
+    let integer = |expr| {
+        Expression::Cast(Box::new(Cast {
+            this: expr,
+            to: DataType::Int {
+                length: None,
+                integer_spelling: true,
+            },
+            double_colon_syntax: false,
+            trailing_comments: vec![],
+            format: None,
+            default: None,
+            inferred_type: None,
+        }))
+    };
+    let part = |fmt: &str, value: Expression| {
+        integer(call("STRFTIME", vec![Expression::string(fmt), value]))
+    };
+    let paren = |this| {
+        Expression::Paren(Box::new(Paren {
+            this,
+            trailing_comments: vec![],
+        }))
+    };
+    let index = |value: Expression| -> Result<Expression> {
+        Ok(match unit {
+            "YEAR" => part("%Y", value),
+            "QUARTER" | "MONTH" => {
+                let months = Expression::Mul(Box::new(BinaryOp::new(
+                    part("%Y", value.clone()),
+                    Expression::number(12),
+                )));
+                let zero_based = Expression::Sub(Box::new(BinaryOp::new(
+                    part("%m", value),
+                    Expression::number(1),
+                )));
+                let month = paren(Expression::Add(Box::new(BinaryOp::new(months, zero_based))));
+                if unit == "QUARTER" {
+                    integer(Expression::Div(Box::new(BinaryOp::new(
+                        month,
+                        Expression::number(3),
+                    ))))
+                } else {
+                    month
+                }
+            }
+            "DAY" => integer(call("JULIANDAY", vec![call("DATE", vec![value])])),
+            "SECOND" => call("UNIXEPOCH", vec![value]),
+            "MINUTE" | "HOUR" => {
+                let fmt = if unit == "MINUTE" {
+                    "%Y-%m-%d %H:%M:00"
+                } else {
+                    "%Y-%m-%d %H:00:00"
+                };
+                let epoch = call(
+                    "UNIXEPOCH",
+                    vec![call("STRFTIME", vec![Expression::string(fmt), value])],
+                );
+                integer(Expression::Div(Box::new(BinaryOp::new(
+                    epoch,
+                    Expression::number(if unit == "MINUTE" { 60 } else { 3600 }),
+                ))))
+            }
+            _ => {
+                return Err(crate::error::Error::unsupported(
+                    format!("DATEDIFF boundary unit {unit}"),
+                    "sqlite",
+                ))
+            }
+        })
+    };
+    Ok(paren(Expression::Sub(Box::new(BinaryOp::new(
+        index(end)?,
+        index(start)?,
+    )))))
 }

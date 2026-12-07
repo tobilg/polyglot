@@ -1522,14 +1522,7 @@ fn to_node_inner(
     let stored_names = context.conservative && dialect == Some(DialectType::Snowflake);
     let alias_ordinal = match (scope_expr, &column) {
         (Expression::Cte(cte), ColumnRef::Name(name)) if !cte.columns.is_empty() => {
-            cte.columns.iter().position(|alias| {
-                if stored_names {
-                    crate::set_operation::identifier_key(alias, dialect) == *name
-                } else {
-                    normalize_column_name(&alias.name, dialect)
-                        == normalize_column_name(name, dialect)
-                }
-            })
+            output_name_position(&cte.columns, name, dialect, stored_names)
         }
         _ => None,
     };
@@ -2224,8 +2217,14 @@ fn resolve_qualified_column(
     if let Some(source_info) = scope.sources.get(table) {
         if source_info.is_scope {
             if let Some(child_scope_id) = find_child_scope(context, scope_id, table) {
-                if let Ok(child) = to_node_inner(
-                    ColumnRef::Name(col_name),
+                let column = derived_column(
+                    &source_info.expression,
+                    col_name,
+                    dialect,
+                    context.conservative,
+                );
+                if let Ok(mut child) = to_node_inner(
+                    column,
                     context,
                     child_scope_id,
                     dialect,
@@ -2236,6 +2235,7 @@ fn resolve_qualified_column(
                     all_cte_scopes,
                     depth + 1,
                 ) {
+                    child.name = col_name.to_string();
                     node.downstream.push(child);
                     return;
                 }
@@ -2272,6 +2272,48 @@ fn resolve_qualified_column(
         child.source_kind = SourceKind::Unknown;
     }
     node.downstream.push(child);
+}
+
+/// The position of `name` in an explicit list of output names, a CTE's column
+/// list or a derived table's column aliases. Snowflake analysis folds column
+/// and output names before it builds the scopes, so there `name` is the stored
+/// key; failing that, it is the name as the list spells it, which a star
+/// expansion writes.
+fn output_name_position(
+    aliases: &[Identifier],
+    name: &str,
+    dialect: Option<DialectType>,
+    stored_names: bool,
+) -> Option<usize> {
+    if !stored_names {
+        let name = normalize_column_name(name, dialect);
+        return aliases
+            .iter()
+            .position(|alias| normalize_column_name(&alias.name, dialect) == name);
+    }
+    aliases
+        .iter()
+        .position(|alias| crate::set_operation::identifier_key(alias, dialect) == name)
+        .or_else(|| aliases.iter().position(|alias| alias.name == name))
+}
+
+/// The column of a derived table that `name` reads. A column alias list, as
+/// in `AS d (x, y)`, replaces the derived table's output names by position,
+/// as a CTE's column list does.
+fn derived_column<'a>(
+    source: &Expression,
+    name: &'a str,
+    dialect: Option<DialectType>,
+    conservative: bool,
+) -> ColumnRef<'a> {
+    let aliases = match source {
+        Expression::Subquery(subquery) => &subquery.column_aliases,
+        Expression::Alias(alias) => &alias.column_aliases,
+        _ => return ColumnRef::Name(name),
+    };
+    let stored_names = conservative && dialect == Some(DialectType::Snowflake);
+    output_name_position(aliases, name, dialect, stored_names)
+        .map_or(ColumnRef::Name(name), ColumnRef::Index)
 }
 
 fn attach_pivot_dependencies(
@@ -2351,8 +2393,9 @@ fn attach_unpivot_dependencies(
     all_cte_scopes: &[ScopeId],
     depth: usize,
 ) -> bool {
-    let normalized = normalize_column_name(col_name, dialect);
-    if normalized == normalize_column_name(&unpivot.name_column.name, dialect) {
+    // Snowflake analysis already folds unquoted identifiers before building scopes.
+    let normalized = unpivot_output_name(col_name, dialect);
+    if normalized == unpivot_output_name(&unpivot.name_column.name, dialect) {
         // The generated name identifies the IN-list entry. It has no input value.
         let mut label = TraceNode::new(
             col_name,
@@ -2512,7 +2555,7 @@ fn pivot_field_columns(
 
 fn pre_pivot_output_columns(source: &Expression, scope: &Scope) -> Option<Vec<String>> {
     match source {
-        Expression::Subquery(subquery) => known_output_columns(&subquery.this),
+        Expression::Subquery(_) => known_output_columns(source),
         Expression::Table(table) if table.schema.is_none() && table.catalog.is_none() => scope
             .lookup_cte(&table.name)
             .and_then(|source| known_output_columns(&source.expression)),
@@ -2521,17 +2564,19 @@ fn pre_pivot_output_columns(source: &Expression, scope: &Scope) -> Option<Vec<St
     }
 }
 
+/// The output names of a query, renamed by a CTE's column list or a derived
+/// table's column aliases.
 fn known_output_columns(expression: &Expression) -> Option<Vec<String>> {
-    let expression = match expression {
-        Expression::Cte(cte) => &cte.this,
-        Expression::Subquery(subquery) => &subquery.this,
-        other => other,
+    let (expression, aliases) = match expression {
+        Expression::Cte(cte) => (&cte.this, cte.columns.as_slice()),
+        Expression::Subquery(subquery) => (&subquery.this, subquery.column_aliases.as_slice()),
+        other => (other, &[][..]),
     };
     let columns = crate::ast_transforms::get_output_column_names(expression);
     if columns.is_empty() || columns.iter().any(|column| column == "*") {
         None
     } else {
-        Some(columns)
+        Some(crate::resolver::apply_alias_columns(columns, aliases))
     }
 }
 
@@ -2613,6 +2658,14 @@ fn pivot_implicit_source_column(pivot: &crate::expressions::Pivot, col_name: &st
     !pivot_columns.contains(&normalized) && !aggregation_columns.contains(&normalized)
 }
 
+fn unpivot_output_name(name: &str, dialect: Option<DialectType>) -> String {
+    if dialect == Some(DialectType::Snowflake) {
+        name.to_owned()
+    } else {
+        normalize_column_name(name, dialect)
+    }
+}
+
 fn unpivot_column_mapping(
     unpivot: &crate::expressions::Unpivot,
     dialect: Option<DialectType>,
@@ -2643,7 +2696,7 @@ fn unpivot_column_mapping(
     let mut mapping = HashMap::new();
     for (idx, value_column) in value_columns.iter().enumerate() {
         mapping.insert(
-            normalize_column_name(value_column, dialect),
+            unpivot_output_name(value_column, dialect),
             value_input_columns.get(idx).cloned().unwrap_or_default(),
         );
     }
@@ -2758,7 +2811,7 @@ fn attach_pivot_input_column(
                 Ok(child_node)
             } else {
                 to_node_inner(
-                    ColumnRef::Name(&col_ref.column),
+                    derived_column(source_expr, &col_ref.column, dialect, context.conservative),
                     context,
                     source_scope_id,
                     dialect,
@@ -2770,7 +2823,8 @@ fn attach_pivot_input_column(
                     depth + 1,
                 )
             };
-            if let Ok(child) = child {
+            if let Ok(mut child) = child {
+                child.name = col_ref.column.clone();
                 node.downstream.push(child);
             }
         }
@@ -3687,15 +3741,36 @@ fn find_select_expr(
     column: &ColumnRef<'_>,
     dialect: Option<DialectType>,
 ) -> Result<Expression> {
-    if let Expression::Select(ref select) = scope_expr {
-        match column {
-            ColumnRef::Name(name) => find_select_expr_by_name(select, name, dialect),
-            ColumnRef::Index(ordinal) => find_select_expr_by_ordinal(select, *ordinal),
+    match (scope_expr, column) {
+        (Expression::Select(select), ColumnRef::Name(name)) => {
+            find_select_expr_by_name(select, name, dialect)
         }
-    } else {
-        Err(Error::invalid_input(
+        (Expression::Select(select), ColumnRef::Index(ordinal)) => {
+            find_select_expr_by_ordinal(select, *ordinal)
+        }
+        // A column of a VALUES list holds the value at its position in each
+        // row; the tuple carries them to the column references they read. A
+        // VALUES scope has no subquery scopes to trace a query through.
+        (Expression::Values(values), ColumnRef::Index(ordinal)) => {
+            let expressions: Vec<_> = values
+                .expressions
+                .iter()
+                .filter_map(|row| row.expressions.get(*ordinal).cloned())
+                .collect();
+            let reason = if expressions.is_empty() {
+                ColumnResolutionReason::NotFound
+            } else {
+                let column = Expression::Tuple(Box::new(crate::expressions::Tuple { expressions }));
+                if query_expressions_in_scope(&column).is_empty() {
+                    return Ok(column);
+                }
+                ColumnResolutionReason::Indeterminate
+            };
+            Err(ordinal_resolution_error(*ordinal, reason))
+        }
+        _ => Err(Error::invalid_input(
             "column resolution requires a SELECT expression",
-        ))
+        )),
     }
 }
 

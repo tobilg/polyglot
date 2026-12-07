@@ -17800,7 +17800,9 @@ impl Generator {
                 self.write("'");
             }
             // Redshift: Uses backslash escaping for single quotes
-            Some(DialectType::Redshift) => {
+            Some(DialectType::Redshift)
+                if self.config.source_dialect != Some(DialectType::MySQL) =>
+            {
                 self.write("'");
                 for c in s.chars() {
                     match c {
@@ -17810,8 +17812,8 @@ impl Generator {
                 }
                 self.write("'");
             }
-            // Oracle: Uses standard double single-quote escaping
-            Some(DialectType::Oracle) => {
+            // Standard quote doubling also round-trips through the Redshift tokenizer.
+            Some(DialectType::Oracle | DialectType::Redshift) => {
                 self.write("'");
                 for ch in s.chars() {
                     if ch == '\'' {
@@ -19544,7 +19546,58 @@ impl Generator {
         result
     }
 
+    fn generate_sqlite_temporal_cast(&mut self, cast: &Cast) -> Result<bool> {
+        if self.config.dialect != Some(DialectType::SQLite)
+            || !self
+                .config
+                .source_dialect
+                .is_some_and(|s| s != DialectType::SQLite)
+        {
+            return Ok(false);
+        }
+        let (function, precise) = match &cast.to {
+            DataType::Date => ("DATE", false),
+            DataType::Time {
+                precision,
+                timezone,
+            } => ("TIME", *timezone || precision.is_some_and(|p| p > 0)),
+            DataType::Timestamp {
+                precision,
+                timezone,
+            } => ("DATETIME", *timezone || precision.is_some_and(|p| p > 0)),
+            DataType::Custom { name } if name == "TIMESTAMPNTZ" => ("DATETIME", false),
+            _ => return Ok(false),
+        };
+        let fractional_or_offset = matches!(&cast.this, Expression::Literal(l) if matches!(l.as_ref(),
+            Literal::String(s) | Literal::Timestamp(s) | Literal::Time(s) if s.contains('.') || s.get(10..).is_some_and(|time| time.contains(['+', '-']))));
+        if cast.format.is_some()
+            || cast.default.is_some()
+            || precise
+            || (function != "DATE" && fractional_or_offset)
+        {
+            self.unsupported("SQLite date functions cannot preserve this cast's format, default, precision or timezone")?;
+        }
+        self.write(function);
+        self.write("(");
+        self.generate_expression(&cast.this)?;
+        if function == "DATETIME"
+            && self.config.source_dialect == Some(DialectType::Snowflake)
+            && matches!(&cast.this, Expression::Literal(l) if matches!(l.as_ref(), Literal::Number(_)))
+        {
+            self.write(", 'unixepoch'");
+        }
+        self.write(")");
+        for comment in &cast.trailing_comments {
+            self.write_space();
+            self.write_formatted_comment(comment);
+        }
+        Ok(true)
+    }
+
     fn generate_cast(&mut self, cast: &Cast) -> Result<()> {
+        if self.generate_sqlite_temporal_cast(cast)? {
+            return Ok(());
+        }
         if self.config.dialect == Some(DialectType::ClickHouse)
             && self
                 .config
@@ -26628,6 +26681,9 @@ impl Generator {
     // Type conversion generators
 
     fn generate_try_cast(&mut self, cast: &Cast) -> Result<()> {
+        if self.generate_sqlite_temporal_cast(cast)? {
+            return Ok(());
+        }
         self.validate_cast_to_hana(cast)?;
         if self.config.dialect == Some(DialectType::Vertica) {
             return Err(crate::error::Error::unsupported(
@@ -26696,6 +26752,9 @@ impl Generator {
     }
 
     fn generate_safe_cast(&mut self, cast: &Cast) -> Result<()> {
+        if self.generate_sqlite_temporal_cast(cast)? {
+            return Ok(());
+        }
         self.validate_cast_to_hana(cast)?;
         if self.config.dialect == Some(DialectType::Vertica) {
             return Err(crate::error::Error::unsupported(

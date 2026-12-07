@@ -500,112 +500,6 @@ impl SQLiteDialect {
                 }
             }
 
-            // DATEDIFF(a, b, unit_string) -> JULIANDAY arithmetic for SQLite
-            "DATEDIFF" | "DATE_DIFF" if f.args.len() == 3 => {
-                let mut args = f.args;
-                let first = args.remove(0); // date1
-                let second = args.remove(0); // date2
-                let unit_expr = args.remove(0); // unit string like 'day'
-
-                // Extract unit string
-                let unit_str = match &unit_expr {
-                    Expression::Literal(lit)
-                        if matches!(lit.as_ref(), crate::expressions::Literal::String(_)) =>
-                    {
-                        let crate::expressions::Literal::String(s) = lit.as_ref() else {
-                            unreachable!()
-                        };
-                        s.to_lowercase()
-                    }
-                    Expression::Identifier(id) => id.name.to_lowercase(),
-                    Expression::Var(v) => v.this.to_lowercase(),
-                    Expression::Column(col) if col.table.is_none() => col.name.name.to_lowercase(),
-                    _ => "day".to_string(),
-                };
-
-                // JULIANDAY(first) - JULIANDAY(second)
-                let jd_first = Expression::Function(Box::new(Function::new(
-                    "JULIANDAY".to_string(),
-                    vec![first],
-                )));
-                let jd_second = Expression::Function(Box::new(Function::new(
-                    "JULIANDAY".to_string(),
-                    vec![second],
-                )));
-                let diff = Expression::Sub(Box::new(BinaryOp::new(jd_first, jd_second)));
-                let paren_diff = Expression::Paren(Box::new(crate::expressions::Paren {
-                    this: diff,
-                    trailing_comments: Vec::new(),
-                }));
-
-                // Apply multiplier based on unit
-                let adjusted = match unit_str.as_str() {
-                    "hour" => Expression::Mul(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "24.0".to_string(),
-                        ))),
-                    ))),
-                    "minute" => Expression::Mul(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "1440.0".to_string(),
-                        ))),
-                    ))),
-                    "second" => Expression::Mul(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "86400.0".to_string(),
-                        ))),
-                    ))),
-                    "nanosecond" => Expression::Mul(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "86400000000000.0".into(),
-                        ))),
-                    ))),
-                    "microsecond" => Expression::Mul(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "86400000000.0".into(),
-                        ))),
-                    ))),
-                    "millisecond" => Expression::Mul(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "86400000.0".into(),
-                        ))),
-                    ))),
-                    "month" => Expression::Div(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "30.0".to_string(),
-                        ))),
-                    ))),
-                    "year" => Expression::Div(Box::new(BinaryOp::new(
-                        paren_diff,
-                        Expression::Literal(Box::new(crate::expressions::Literal::Number(
-                            "365.0".to_string(),
-                        ))),
-                    ))),
-                    _ => paren_diff, // day is the default
-                };
-
-                // CAST(... AS INTEGER)
-                Ok(Expression::Cast(Box::new(Cast {
-                    this: adjusted,
-                    to: crate::expressions::DataType::Int {
-                        length: None,
-                        integer_spelling: true,
-                    },
-                    trailing_comments: Vec::new(),
-                    double_colon_syntax: false,
-                    format: None,
-                    default: None,
-                    inferred_type: None,
-                })))
-            }
-
             // STRFTIME with single arg -> add CURRENT_TIMESTAMP as second arg
             "STRFTIME" if f.args.len() == 1 => {
                 let mut args = f.args;
@@ -711,9 +605,6 @@ impl SQLiteDialect {
     }
 
     fn transform_cast(&self, c: Cast) -> Result<Expression> {
-        // SQLite has limited type support, map types appropriately
-        // The type mapping is handled in the generator via type_mapping
-        // For now, just pass through
         Ok(Expression::Cast(Box::new(c)))
     }
 }

@@ -7480,6 +7480,13 @@ impl Parser {
         }
     }
 
+    fn unpivot_output_identifier(&mut self) -> Result<Identifier> {
+        let quoted = self.check(TokenType::QuotedIdentifier);
+        let mut identifier = self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?;
+        identifier.quoted = quoted;
+        Ok(identifier)
+    }
+
     /// Parse UNPIVOT clause
     /// UNPIVOT (value_column FOR name_column IN (col1, col2, ...))
     /// UNPIVOT ((col1, col2) FOR name_column IN (col1, col2, ...))
@@ -7502,25 +7509,20 @@ impl Parser {
         let (value_column, value_column_parenthesized, extra_value_columns) =
             if self.match_token(TokenType::LParen) {
                 // Parenthesized value column(s)
-                let col = self.expect_identifier_or_keyword()?;
+                let col = self.unpivot_output_identifier()?;
                 let mut extra_cols = Vec::new();
                 while self.match_token(TokenType::Comma) {
-                    extra_cols
-                        .push(self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?);
+                    extra_cols.push(self.unpivot_output_identifier()?);
                 }
                 self.expect(TokenType::RParen)?;
-                (Identifier::new(col), true, extra_cols)
+                (col, true, extra_cols)
             } else {
-                (
-                    self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?,
-                    false,
-                    Vec::new(),
-                )
+                (self.unpivot_output_identifier()?, false, Vec::new())
             };
 
         // FOR name_column
         self.expect(TokenType::For)?;
-        let name_column = self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?;
+        let name_column = self.unpivot_output_identifier()?;
 
         // IN (columns with optional aliases)
         // Format: col1 [AS alias1], col2 [AS alias2], ...

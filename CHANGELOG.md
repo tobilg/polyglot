@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
-## [0.14.5] - 2026-12-06
+## [0.14.5] - 2026-12-07
 
 ### Added
 
@@ -25,6 +25,28 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
+- Temporal casts transpiled to SQLite use its date and time functions,
+  including casts inside window functions. SQLite-to-SQLite queries retain
+  their native cast behavior.
+  ([#571](https://github.com/tobilg/polyglot/pull/571))
+- SQLite output for `DATEDIFF` and `DATE_DIFF` preserves operand order and
+  counts calendar boundaries for supported units. For example, crossing
+  midnight counts as one day. DuckDB positional parameters keep their
+  original bindings.
+  ([#572](https://github.com/tobilg/polyglot/pull/572))
+- Snowflake `UNPIVOT` value columns trace to their inputs through CTEs and
+  derived tables, including when a quoted value name differs from the
+  generated label only by case. BigQuery rejects parameters in these
+  column declarations.
+  ([#584](https://github.com/tobilg/polyglot/pull/584))
+- Query analysis traces columns through unnamed derived tables and positional
+  column aliases. It respects input-column and projection-alias visibility
+  for `DISTINCT` and resolves parenthesized `DISTINCT ON` keys by name or ordinal.
+  ([#586](https://github.com/tobilg/polyglot/pull/586))
+- MySQL `DATE_FORMAT` translates to `TO_CHAR` for PostgreSQL, Redshift, and
+  Materialize. Formats such as `%Y-%m` and `%x-%v` preserve calendar months
+  and ISO weeks, and literal text and apostrophes survive the conversion.
+  ([#592](https://github.com/tobilg/polyglot/pull/592))
 - Transpiling deeply nested CTEs no longer overflows the stack while copying
   the query for a transformation.
   ([#554](https://github.com/tobilg/polyglot/issues/554))

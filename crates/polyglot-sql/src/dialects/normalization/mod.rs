@@ -1998,6 +1998,8 @@ pub(super) fn normalize(
                             {
                                 Action::Scalar(scalar::Action::PostgresConcatToTsql)
                             }
+                            "DATEDIFF_BIG" if source == DialectType::TSQL && target == DialectType::SQLite =>
+                                Action::Scalar(scalar::Action::GenericFunctionNormalize),
                             "ARBITRARY" | "AGGREGATE"
                             | "REGEXP_MATCHES"
                             | "STRUCT_EXTRACT"
@@ -4179,6 +4181,30 @@ pub(super) fn prepare_source_formats(
     source: DialectType,
     target: DialectType,
 ) -> Result<Expression> {
+    if source == DialectType::MySQL
+        && matches!(
+            target,
+            DialectType::PostgreSQL | DialectType::Redshift | DialectType::Materialize
+        )
+    {
+        return crate::traversal::transform_all(expr, &|e| {
+            let Expression::Function(mut f) = e else {
+                return Ok(e);
+            };
+            if f.qualified_name.is_empty()
+                && f.name.eq_ignore_ascii_case("DATE_FORMAT")
+                && f.args.len() == 2
+            {
+                if let Expression::Literal(l) = &f.args[1] {
+                    if let Literal::String(format) = l.as_ref() {
+                        f.args[1] = Expression::string(mysql_to_char_template(format, target)?);
+                        f.name = "TO_CHAR".into();
+                    }
+                }
+            }
+            Ok(Expression::Function(f))
+        });
+    }
     if target != DialectType::DuckDB
         || !matches!(
             source,
@@ -4219,6 +4245,74 @@ pub(super) fn prepare_source_formats(
     })
 }
 
+/// PostgreSQL-style templates interpret bare letters as directives. Quote runs
+/// of literal text inside the template; SQL literal escaping happens at emission.
+fn mysql_to_char_template(format: &str, target: DialectType) -> Result<String> {
+    let mut template = String::new();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            if c.is_alphabetic() || matches!(c, '"' | '\\') {
+                template.push('"');
+                let mut literal = c;
+                loop {
+                    if matches!(literal, '"' | '\\') {
+                        template.push('\\');
+                    }
+                    template.push(literal);
+                    let Some(next) =
+                        chars.next_if(|n| n.is_alphabetic() || matches!(n, '"' | '\\'))
+                    else {
+                        break;
+                    };
+                    literal = next;
+                }
+                template.push('"');
+            } else {
+                template.push(c);
+            }
+            continue;
+        }
+        let directive = chars.next().unwrap_or('%');
+        template.push_str(match directive {
+            '%' => "%",
+            'Y' => "YYYY",
+            'y' => "YY",
+            'm' => "MM",
+            'c' => "FMMM",
+            'd' => "DD",
+            'e' => "FMDD",
+            'H' => "HH24",
+            'k' => "FMHH24",
+            'h' | 'I' => "HH12",
+            'l' => "FMHH12",
+            'i' => "MI",
+            's' | 'S' => "SS",
+            'f' => "US",
+            'j' => "DDD",
+            'p' => "AM",
+            'r' => "HH12:MI:SS AM",
+            'T' => "HH24:MI:SS",
+            'x' => "IYYY",
+            'v' => "IW",
+            'b' if target == DialectType::PostgreSQL => "TMMon",
+            'b' => "Mon",
+            'M' => "FMMonth",
+            'a' => "Dy",
+            'W' => "FMDay",
+            other => {
+                return Err(crate::error::Error::unsupported(
+                    format!(
+                        "MySQL DATE_FORMAT directive %{other} has no supported target template"
+                    ),
+                    target.to_string(),
+                ))
+            }
+        });
+    }
+    Ok(template)
+}
+
 /// Assign SQLite bind slots in source-token order before STRFTIME can reorder
 /// its arguments. A single bind, or binds in only one argument, keep plain '?'.
 pub(super) fn sqlite_placeholder_indices(expr: Expression) -> Result<Expression> {
@@ -4229,6 +4323,15 @@ pub(super) fn sqlite_placeholder_indices(expr: Expression) -> Result<Expression>
     for node in expr.dfs() {
         match node {
             Expression::Placeholder(p) => positions.extend(p.index),
+            Expression::Function(f)
+                if f.args.len() == 3
+                    && matches!(
+                        f.name.to_ascii_uppercase().as_str(),
+                        "DATE_DIFF" | "DATEDIFF"
+                    ) =>
+            {
+                reordered |= f.args.iter().any(|arg| arg.contains(placeholder));
+            }
             Expression::Function(f)
                 if f.name.eq_ignore_ascii_case("STRFTIME") && f.args.len() == 2 =>
             {
