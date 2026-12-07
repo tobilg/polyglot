@@ -1,0 +1,12 @@
+# The all-dialects core crate can exceed hosted Linux runner memory during
+# LLVM optimization. Keep code generation in smaller, serial work units.
+[build]
+jobs = 1
+
+[profile.python_release]
+lto = "off"
+codegen-units = 128
+
+[profile.ffi_release]
+lto = "off"
+codegen-units = 128

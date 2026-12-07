@@ -361,8 +361,8 @@ jobs:
           rust-toolchain: '1.99.1'
           target: ${{ matrix.target }}
           manylinux: '2014'
-          args: --profile python_release --out dist --find-interpreter --manifest-path crates/polyglot-sql-python/Cargo.toml
-          sccache: true
+          args: --config .cargo/linux-release.toml --profile python_release --out dist --find-interpreter --manifest-path crates/polyglot-sql-python/Cargo.toml
+          sccache: false
 
       - name: Smoke test built wheel (Linux x86_64)
         if: matrix.target == 'x86_64'
@@ -731,17 +731,13 @@ jobs:
         if: matrix.use_cross
         env:
           CARGO_TARGET_DIR: ${{ matrix.target_dir }}
-          # The core crate can exhaust the runner's memory as one LLVM unit.
-          # Split codegen and limit concurrency while retaining ThinLTO.
-          CARGO_PROFILE_FFI_RELEASE_CODEGEN_UNITS: "16"
-          CARGO_BUILD_JOBS: "1"
-        run: cross build -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
+        run: cross build --config .cargo/linux-release.toml -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
 
       - name: Build FFI artifacts with cargo
         if: ${{ !matrix.use_cross }}
         env:
           CARGO_TARGET_DIR: ${{ matrix.target_dir }}
-        run: cargo build -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
+        run: cargo build ${{ runner.os == 'Linux' && '--config .cargo/linux-release.toml' || '' }} -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
 
       - name: Package archive (unix)
         if: runner.os != 'Windows'
