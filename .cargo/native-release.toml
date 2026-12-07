@@ -1,4 +1,4 @@
-# The all-dialects core crate can exceed hosted Linux runner memory during
+# The all-dialects core crate can exceed hosted runner memory during
 # LLVM optimization. Keep code generation in smaller, serial work units.
 [build]
 jobs = 1

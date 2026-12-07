@@ -361,7 +361,7 @@ jobs:
           rust-toolchain: '1.99.1'
           target: ${{ matrix.target }}
           manylinux: '2014'
-          args: --config .cargo/linux-release.toml --profile python_release --out dist --find-interpreter --manifest-path crates/polyglot-sql-python/Cargo.toml
+          args: --config .cargo/native-release.toml --profile python_release --out dist --find-interpreter --manifest-path crates/polyglot-sql-python/Cargo.toml
           sccache: false
 
       - name: Smoke test built wheel (Linux x86_64)
@@ -407,7 +407,7 @@ jobs:
         with:
           rust-toolchain: '1.99.1'
           target: ${{ matrix.target }}
-          args: --profile python_release --out dist --find-interpreter --manifest-path crates/polyglot-sql-python/Cargo.toml
+          args: --config .cargo/native-release.toml --profile python_release --out dist --find-interpreter --manifest-path crates/polyglot-sql-python/Cargo.toml
           # sccache's remote-cache startup errors do not fall back to rustc.
           sccache: false
 
@@ -731,13 +731,13 @@ jobs:
         if: matrix.use_cross
         env:
           CARGO_TARGET_DIR: ${{ matrix.target_dir }}
-        run: cross build --config .cargo/linux-release.toml -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
+        run: cross build --config .cargo/native-release.toml -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
 
       - name: Build FFI artifacts with cargo
         if: ${{ !matrix.use_cross }}
         env:
           CARGO_TARGET_DIR: ${{ matrix.target_dir }}
-        run: cargo build ${{ runner.os == 'Linux' && '--config .cargo/linux-release.toml' || '' }} -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
+        run: cargo build ${{ runner.os != 'Windows' && '--config .cargo/native-release.toml' || '' }} -p polyglot-sql-ffi --profile ffi_release --target ${{ matrix.target }}
 
       - name: Package archive (unix)
         if: runner.os != 'Windows'
