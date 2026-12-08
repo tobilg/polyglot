@@ -2338,11 +2338,25 @@ impl DuckDBDialect {
                 f.args,
             )))),
 
-            // STRTOK_TO_ARRAY -> STR_SPLIT
-            "STRTOK_TO_ARRAY" => Ok(Expression::Function(Box::new(Function::new(
-                "STR_SPLIT".to_string(),
-                f.args,
-            )))),
+            "STRTOK_TO_ARRAY" if f.args.len() == 2 => {
+                let mut args = f.args.into_iter();
+                let str_arg = args.next().unwrap();
+                let delim_arg = args.next().unwrap();
+                Ok(Expression::Case(Box::new(Case {
+                    operand: None,
+                    whens: vec![(
+                        Expression::IsNull(Box::new(crate::expressions::IsNull {
+                            this: delim_arg.clone(),
+                            not: false,
+                            postfix_form: false,
+                        })),
+                        Expression::Null(crate::expressions::Null),
+                    )],
+                    else_: Some(Self::strtok_tokens(str_arg, delim_arg, ".^")),
+                    comments: Vec::new(),
+                    inferred_type: None,
+                })))
+            }
 
             // REGEXP_SPLIT -> STR_SPLIT_REGEX in DuckDB
             "REGEXP_SPLIT" => Ok(Expression::Function(Box::new(Function::new(
@@ -6788,74 +6802,7 @@ impl DuckDBDialect {
                     pos_is_null,
                 )));
 
-                // Inner CASE for the regex pattern:
-                // CASE WHEN delim = '' THEN ''
-                //      ELSE '[' || REGEXP_REPLACE(delim, '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']'
-                // END
-                let regex_replace = Expression::Function(Box::new(Function::new(
-                    "REGEXP_REPLACE".to_string(),
-                    vec![
-                        delim_arg.clone(),
-                        Expression::string(r"([\[\]^.\-*+?(){}|$\\])".to_string()),
-                        Expression::string(r"\\\1".to_string()),
-                        Expression::string("g".to_string()),
-                    ],
-                )));
-
-                // '[' || REGEXP_REPLACE(...) || ']'
-                let concat_regex = Expression::DPipe(Box::new(crate::expressions::DPipe {
-                    this: Box::new(Expression::DPipe(Box::new(crate::expressions::DPipe {
-                        this: Box::new(Expression::string("[".to_string())),
-                        expression: Box::new(regex_replace),
-                        safe: None,
-                    }))),
-                    expression: Box::new(Expression::string("]".to_string())),
-                    safe: None,
-                }));
-
-                let inner_case = Expression::Case(Box::new(Case {
-                    operand: None,
-                    whens: vec![(
-                        Expression::Eq(Box::new(BinaryOp::new(delim_arg.clone(), empty_str()))),
-                        empty_str(),
-                    )],
-                    else_: Some(concat_regex),
-                    comments: Vec::new(),
-                    inferred_type: None,
-                }));
-
-                // REGEXP_SPLIT_TO_ARRAY(str, <inner_case>)
-                let regexp_split = Expression::Function(Box::new(Function::new(
-                    "REGEXP_SPLIT_TO_ARRAY".to_string(),
-                    vec![str_arg.clone(), inner_case],
-                )));
-
-                // Lambda: x -> NOT x = ''
-                let lambda = Expression::Lambda(Box::new(crate::expressions::LambdaExpr {
-                    parameters: vec![Identifier::new("x".to_string())],
-                    body: Expression::Not(Box::new(crate::expressions::UnaryOp {
-                        this: Expression::Eq(Box::new(BinaryOp::new(
-                            Expression::boxed_column(Column {
-                                table: None,
-                                name: Identifier::new("x".to_string()),
-                                join_mark: false,
-                                trailing_comments: Vec::new(),
-                                span: None,
-                                inferred_type: None,
-                            }),
-                            empty_str(),
-                        ))),
-                        inferred_type: None,
-                    })),
-                    colon: false,
-                    parameter_types: Vec::new(),
-                }));
-
-                // LIST_FILTER(<regexp_split>, <lambda>)
-                let list_filter = Expression::Function(Box::new(Function::new(
-                    "LIST_FILTER".to_string(),
-                    vec![regexp_split, lambda],
-                )));
+                let list_filter = Self::strtok_tokens(str_arg.clone(), delim_arg.clone(), "");
 
                 // LIST_FILTER(...)[pos]
                 let subscripted = Expression::Subscript(Box::new(crate::expressions::Subscript {
@@ -6881,6 +6828,84 @@ impl DuckDBDialect {
             // Pass through everything else
             _ => Ok(Expression::Function(Box::new(f))),
         }
+    }
+
+    /// Split a string on each character of a Snowflake STRTOK delimiter, dropping empty tokens.
+    fn strtok_tokens(
+        str_arg: Expression,
+        delim_arg: Expression,
+        empty_delim_pattern: &str,
+    ) -> Expression {
+        let empty_str = || Expression::string("".to_string());
+
+        // Inner CASE for the regex pattern:
+        // CASE WHEN delim = '' THEN <empty_delim_pattern>
+        //      ELSE '[' || REGEXP_REPLACE(delim, '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']'
+        // END
+        let regex_replace = Expression::Function(Box::new(Function::new(
+            "REGEXP_REPLACE".to_string(),
+            vec![
+                delim_arg.clone(),
+                Expression::string(r"([\[\]^.\-*+?(){}|$\\])".to_string()),
+                Expression::string(r"\\\1".to_string()),
+                Expression::string("g".to_string()),
+            ],
+        )));
+
+        // '[' || REGEXP_REPLACE(...) || ']'
+        let concat_regex = Expression::DPipe(Box::new(crate::expressions::DPipe {
+            this: Box::new(Expression::DPipe(Box::new(crate::expressions::DPipe {
+                this: Box::new(Expression::string("[".to_string())),
+                expression: Box::new(regex_replace),
+                safe: None,
+            }))),
+            expression: Box::new(Expression::string("]".to_string())),
+            safe: None,
+        }));
+
+        let inner_case = Expression::Case(Box::new(Case {
+            operand: None,
+            whens: vec![(
+                Expression::Eq(Box::new(BinaryOp::new(delim_arg, empty_str()))),
+                Expression::string(empty_delim_pattern.to_string()),
+            )],
+            else_: Some(concat_regex),
+            comments: Vec::new(),
+            inferred_type: None,
+        }));
+
+        // REGEXP_SPLIT_TO_ARRAY(str, <inner_case>)
+        let regexp_split = Expression::Function(Box::new(Function::new(
+            "REGEXP_SPLIT_TO_ARRAY".to_string(),
+            vec![str_arg, inner_case],
+        )));
+
+        // Lambda: x -> NOT x = ''
+        let lambda = Expression::Lambda(Box::new(crate::expressions::LambdaExpr {
+            parameters: vec![Identifier::new("x".to_string())],
+            body: Expression::Not(Box::new(crate::expressions::UnaryOp {
+                this: Expression::Eq(Box::new(BinaryOp::new(
+                    Expression::boxed_column(Column {
+                        table: None,
+                        name: Identifier::new("x".to_string()),
+                        join_mark: false,
+                        trailing_comments: Vec::new(),
+                        span: None,
+                        inferred_type: None,
+                    }),
+                    empty_str(),
+                ))),
+                inferred_type: None,
+            })),
+            colon: false,
+            parameter_types: Vec::new(),
+        }));
+
+        // LIST_FILTER(<regexp_split>, <lambda>)
+        Expression::Function(Box::new(Function::new(
+            "LIST_FILTER".to_string(),
+            vec![regexp_split, lambda],
+        )))
     }
 
     /// Convert Snowflake date format to DuckDB strptime format
@@ -8925,6 +8950,26 @@ mod tests {
             transpile_to_duckdb_from("SELECT SUBSTRING('hello', 0, 2)", DialectType::DuckDB),
             "SELECT SUBSTRING('hello', 0, 2)"
         );
+    }
+
+    #[test]
+    fn test_snowflake_strtok_to_array_splits_on_each_delimiter_character() {
+        for (input, expected) in [
+            (
+                "SELECT STRTOK_TO_ARRAY('a,b  c', ', ')",
+                r"SELECT CASE WHEN ', ' IS NULL THEN NULL ELSE LIST_FILTER(REGEXP_SPLIT_TO_ARRAY('a,b  c', CASE WHEN ', ' = '' THEN '.^' ELSE '[' || REGEXP_REPLACE(', ', '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']' END), LAMBDA x : NOT x = '') END",
+            ),
+            (
+                "SELECT STRTOK_TO_ARRAY(s) FROM t",
+                r"SELECT CASE WHEN ' ' IS NULL THEN NULL ELSE LIST_FILTER(REGEXP_SPLIT_TO_ARRAY(s, CASE WHEN ' ' = '' THEN '.^' ELSE '[' || REGEXP_REPLACE(' ', '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']' END), LAMBDA x : NOT x = '') END FROM t",
+            ),
+        ] {
+            assert_eq!(
+                transpile_to_duckdb_from(input, DialectType::Snowflake),
+                expected,
+                "{input}"
+            );
+        }
     }
 
     #[test]
