@@ -159,6 +159,20 @@ jobs:
       - name: Build Python API documentation
         run: make python-docs-build
 
+      - name: Verify generated documentation
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          test -f packages/python-docs/dist/index.html || { echo "Missing packages/python-docs/dist/index.html"; exit 1; }
+
+      - name: Save python-docs-site for release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-docs-site
+          path: packages/python-docs/dist
+          include-hidden-files: true
+          if-no-files-found: error
+
   wasi-module:
     needs: rust-test
     runs-on: ubuntu-latest
@@ -293,6 +307,47 @@ jobs:
       - name: Build TypeScript API documentation
         run: make documentation-build
 
+      - name: Verify docs version matches release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          expected_version="${GITHUB_REF_NAME#v}"
+          if ! grep -Fq "v${expected_version}" packages/documentation/dist/modules.html; then
+            echo "Documentation version mismatch: expected v${expected_version}"
+            exit 1
+          fi
+
+      - name: Save documentation-site for release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: documentation-site
+          path: packages/documentation/dist
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Build Playground
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: cd packages/playground && pnpm run build
+
+      - name: Verify playground SDK/WASM version matches release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          expected_version="${GITHUB_REF_NAME#v}"
+          actual_version="$(node -e "const fs=require('node:fs'); const p=JSON.parse(fs.readFileSync('packages/sdk/wasm/package.json','utf8')); process.stdout.write(p.version);")"
+          if [ "$actual_version" != "$expected_version" ]; then
+            echo "Playground SDK/WASM version mismatch: expected=$expected_version actual=$actual_version"
+            exit 1
+          fi
+
+      - name: Save playground-site for release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: playground-site
+          path: packages/playground/dist
+          include-hidden-files: true
+          if-no-files-found: error
+
       - name: Verify SDK/WASM version matches release tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -331,18 +386,14 @@ jobs:
         with:
           name: wasm
           path: packages/sdk/wasm/
+          if-no-files-found: error
 
       - name: Upload SDK dist artifact
         uses: actions/upload-artifact@v7
         with:
           name: dist
           path: packages/sdk/dist/
-
-      - name: Upload SDK generated bindings artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: sdk-generated-bindings
-          path: packages/sdk/src/generated/
+          if-no-files-found: error
 
   python-wheels-linux:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -376,6 +427,7 @@ jobs:
         with:
           name: python-wheels-linux-${{ matrix.target }}
           path: dist
+          if-no-files-found: error
 
   python-wheels-macos:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -422,6 +474,7 @@ jobs:
         with:
           name: python-wheels-macos-${{ matrix.target }}
           path: dist
+          if-no-files-found: error
 
   python-wheels-windows:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -452,6 +505,7 @@ jobs:
         with:
           name: python-wheels-windows-x86_64
           path: dist
+          if-no-files-found: error
 
   python-sdist:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -472,17 +526,12 @@ jobs:
         with:
           name: python-wheels-sdist
           path: dist
+          if-no-files-found: error
 
-  publish-pypi:
+  verify-python-distributions:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [python-wheels-linux, python-wheels-macos, python-wheels-windows, python-sdist]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    environment:
-      name: pypi
-      url: https://pypi.org/p/polyglot-sql
     steps:
       - uses: actions/checkout@v7
 
@@ -558,12 +607,37 @@ jobs:
           assert polyglot_sql.transpile("SELECT 1", read="postgres", write="postgres") == ["SELECT 1"]
           PY
 
+  release-ready:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [sdk-build, go-sdk, go-sdk-release-artifact, verify-python-distributions, prepare-release-assets]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "All release builds and checks passed."
+
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release-ready
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: pypi
+      url: https://pypi.org/p/polyglot-sql
+    steps:
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: python-wheels-*
+          merge-multiple: true
+          path: dist
+
       - name: Publish Python package to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
 
   publish-crate:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: sdk-build
+    needs: release-ready
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -628,7 +702,7 @@ jobs:
 
   publish-npm:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: sdk-build
+    needs: release-ready
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -767,14 +841,13 @@ jobs:
         with:
           name: ffi-${{ matrix.archive_name }}
           path: polyglot-sql-ffi-${{ matrix.archive_name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
 
-  publish-ffi-assets:
-    name: Publish FFI and WASI release assets
+  prepare-release-assets:
+    name: Prepare FFI and WASI release assets
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ffi-build-artifacts, go-sdk-release-artifact, wasi-module]
+    needs: [ffi-build-artifacts, wasi-module]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Download all FFI archives
         uses: actions/download-artifact@v8
@@ -803,6 +876,26 @@ jobs:
             exit 1
           fi
           sha256sum "${files[@]}" > checksums.sha256
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+
+  publish-ffi-assets:
+    name: Publish FFI and WASI release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release-ready
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
 
       - name: Attach assets to GitHub release
         uses: softprops/action-gh-release@v2
@@ -841,7 +934,7 @@ jobs:
 
   tag-go-module:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [go-sdk-release-artifact]
+    needs: release-ready
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -878,31 +971,13 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Download WASM artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: wasm
-          path: packages/sdk/wasm/
-
-      - name: Download SDK generated bindings artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: sdk-generated-bindings
-          path: packages/sdk/src/generated/
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build documentation
-        run: cd packages/documentation && pnpm run build
-
-      - name: Verify docs version matches release tag
-        run: |
-          expected_version="${GITHUB_REF_NAME#v}"
-          if ! grep -Fq "v${expected_version}" packages/documentation/dist/modules.html; then
-            echo "Documentation version mismatch: expected v${expected_version}"
-            exit 1
-          fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: documentation-site
+          path: packages/documentation/dist
 
       - name: Validate Cloudflare credentials
         env:
@@ -927,22 +1002,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - uses: actions/download-artifact@v8
         with:
-          python-version: '3.14'
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Build Python API documentation
-        run: |
-          cd crates/polyglot-sql-python
-          uv run --with mkdocs mkdocs build --strict --clean --config-file mkdocs.yml --site-dir ../../packages/python-docs/dist
-
-      - name: Verify generated documentation
-        run: |
-          test -f packages/python-docs/dist/index.html || { echo "Missing packages/python-docs/dist/index.html"; exit 1; }
+          name: python-docs-site
+          path: packages/python-docs/dist
 
       - name: Validate Cloudflare credentials
         env:
@@ -977,32 +1040,13 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Download WASM artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: wasm
-          path: packages/sdk/wasm/
-
-      - name: Download SDK dist artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: dist
-          path: packages/sdk/dist/
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Playground
-        run: cd packages/playground && pnpm run build
-
-      - name: Verify playground SDK/WASM version matches release tag
-        run: |
-          expected_version="${GITHUB_REF_NAME#v}"
-          actual_version="$(node -e "const fs=require('node:fs'); const p=JSON.parse(fs.readFileSync('packages/sdk/wasm/package.json','utf8')); process.stdout.write(p.version);")"
-          if [ "$actual_version" != "$expected_version" ]; then
-            echo "Playground SDK/WASM version mismatch: expected=$expected_version actual=$actual_version"
-            exit 1
-          fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: playground-site
+          path: packages/playground/dist
 
       - name: Validate Cloudflare credentials
         env:
