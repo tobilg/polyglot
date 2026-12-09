@@ -2649,6 +2649,15 @@ fn annotate_scoped_expression_with_outer(
     dialect: Option<DialectType>,
     outer: Option<&dyn Schema>,
 ) -> OutputColumns {
+    crate::guard::with_optimizer_stack(|| annotate_scoped_expression_inner(expression, parent, dialect, outer))
+}
+
+fn annotate_scoped_expression_inner(
+    expression: &mut Expression,
+    parent: Option<&dyn Schema>,
+    dialect: Option<DialectType>,
+    outer: Option<&dyn Schema>,
+) -> OutputColumns {
     match expression {
         Expression::Select(select) => annotate_select(select, parent, dialect, outer),
         Expression::Subquery(subquery) => {

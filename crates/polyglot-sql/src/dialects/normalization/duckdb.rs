@@ -537,3 +537,63 @@ mod tests {
         }
     }
 }
+
+pub(super) fn normalize_series_relations(node: &mut Expression, source: DialectType) -> Result<()> {
+    let joins = match node {
+        Expression::Select(select) => {
+            if let Some(from) = &mut select.from {
+                for relation in &mut from.expressions {
+                    normalize_series_relation(relation, source)?;
+                }
+            }
+            &mut select.joins
+        }
+        Expression::JoinedTable(joined) => {
+            normalize_series_relation(&mut joined.left, source)?;
+            &mut joined.joins
+        }
+        _ => return Ok(()),
+    };
+    for join in joins {
+        normalize_series_relation(&mut join.this, source)?;
+    }
+    Ok(())
+}
+
+fn normalize_series_relation(relation: &mut Expression, source: DialectType) -> Result<()> {
+    let inner = match &mut *relation {
+        Expression::Alias(alias) => &mut alias.this,
+        other => &mut *other,
+    };
+    let Expression::Function(func) = inner else { return Ok(()) };
+    let (table, column) = match source {
+        DialectType::SQLite if func.name.eq_ignore_ascii_case("generate_series") => {
+            if func.args.len() == 1 {
+                func.args.push(Expression::number(4_294_967_295));
+            }
+            ("generate_series", "value")
+        }
+        DialectType::ClickHouse if func.name.eq_ignore_ascii_case("numbers") => {
+            if !(1..=3).contains(&func.args.len()) {
+                return Err(crate::error::Error::unsupported("unbounded or invalid numbers() table function", "DuckDB"));
+            }
+            if func.args.len() >= 2 {
+                let limit = std::mem::replace(&mut func.args[1], Expression::number(0));
+                func.args[1] = Expression::Add(Box::new(BinaryOp::new(func.args[0].clone(), limit)));
+            }
+            func.name = "RANGE".into();
+            ("numbers", "number")
+        }
+        _ => return Ok(()),
+    };
+    if !matches!(relation, Expression::Alias(_)) {
+        let series = std::mem::replace(relation, Expression::Null(crate::expressions::Null));
+        *relation = series.alias(table);
+    }
+    if let Expression::Alias(alias) = relation {
+        if alias.column_aliases.is_empty() {
+            alias.column_aliases.push(Identifier::new(column));
+        }
+    }
+    Ok(())
+}

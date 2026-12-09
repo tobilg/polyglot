@@ -39,6 +39,7 @@ export interface LineageNode {
   expression: Expression;
   source: Expression;
   downstream: LineageNode[];
+  column_uses?: import('./index').ColumnUseFact[];
   source_name: string;
   source_kind: LineageSourceKind;
   source_alias?: string;

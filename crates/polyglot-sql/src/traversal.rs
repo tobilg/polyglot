@@ -489,7 +489,24 @@ pub fn transform_all<F>(expr: Expression, fun: &F) -> crate::Result<Expression>
 where
     F: Fn(Expression) -> crate::Result<Expression>,
 {
-    transform_with_dispatch(expr, fun, &|_| true, &|node, fun| fun(node))
+    transform_all_pruned(expr, fun, &|_| true)
+}
+
+/// Transforms nodes bottom-up like [`transform_all`], checking `descend` before
+/// visiting each node. Returning false preserves the entire subtree and skips
+/// the transform callback for both its root and its descendants.
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+pub fn transform_all_pruned<F, P>(expr: Expression, fun: &F, descend: &P) -> crate::Result<Expression>
+where
+    F: Fn(Expression) -> crate::Result<Expression>,
+    P: Fn(&Expression) -> bool,
+{
+    transform_with_dispatch(expr, fun, descend, &|node, _| Ok(node))
 }
 
 // Shared stack engine. Dialect rewrites retain their selective dispatch and

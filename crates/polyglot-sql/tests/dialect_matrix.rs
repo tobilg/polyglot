@@ -7381,3 +7381,59 @@ fn duckdb_listagg_inline_ordering() {
         );
     }
 }
+
+#[test]
+fn series_table_functions_preserve_source_columns_and_bounds() {
+    use DialectType::{ClickHouse, DuckDB, SQLite};
+    for (source, sql, expected) in [
+        (SQLite, "SELECT value FROM generate_series(1, 2)", "SELECT value FROM GENERATE_SERIES(1, 2) AS generate_series(value)"),
+        (ClickHouse, "SELECT number FROM numbers(1, 2)", "SELECT number FROM RANGE(1, 1 + 2) AS numbers(number)"),
+        (ClickHouse, "SELECT s.number FROM numbers(0) AS s", "SELECT s.number FROM RANGE(0, 0) AS s(number)"),
+    ] {
+        assert_eq!(transpile(sql, source, DuckDB), expected);
+    }
+}
+
+#[test]
+fn sqlite_rejects_parenthesized_compound_operands() {
+    use DialectType::{BigQuery, DuckDB, PostgreSQL, SQLite};
+    for op in ["UNION", "UNION ALL", "EXCEPT", "INTERSECT"] {
+        let sql = format!("SELECT 1 a {op} (SELECT 2 EXCEPT SELECT 3)");
+        assert!(polyglot_sql::parse(&sql, SQLite).is_err());
+        assert!(!polyglot_sql::validate(&sql, SQLite).valid);
+        assert!(polyglot_sql::transpile(&sql, SQLite, DuckDB).is_err());
+        for dialect in [BigQuery, DuckDB, PostgreSQL] {
+            polyglot_sql::parse(&sql, dialect).unwrap();
+        }
+    }
+    polyglot_sql::parse("SELECT * FROM (SELECT 1 UNION SELECT 2)", SQLite).unwrap();
+}
+
+#[test]
+fn snowflake_strtok_array_extracts_nonempty_tokens_in_duckdb() {
+    for (args, input, delimiter) in [
+        ("'a,b  c', ', '", "'a,b  c'", "', '"),
+        ("'.a..b.', '.'", "'.a..b.'", "'.'"),
+        ("'a b  c'", "'a b  c'", "' '"),
+        ("s, d", "s", "d"),
+        ("'', ''", "''", "''"),
+        ("s, NULL", "s", "NULL"),
+    ] {
+        let sql = format!("SELECT STRTOK_TO_ARRAY({args})");
+        let expected = format!(r"SELECT REGEXP_EXTRACT_ALL({input}, '[^\P{{Any}}' || REGEXP_ESCAPE({delimiter}) || ']+')");
+        assert_eq!(transpile(&sql, DialectType::Snowflake, DialectType::DuckDB), expected);
+    }
+}
+
+#[test]
+fn duckdb_unpacked_columns_preserves_star_modifiers_in_arguments() {
+    for sql in [
+        "SELECT * FROM t WHERE HASH(*COLUMNS(* EXCLUDE (a))) = 1",
+        "SELECT ROW_NUMBER() OVER (PARTITION BY HASH(*COLUMNS(* EXCLUDE (a))) ORDER BY a) FROM t",
+        "SELECT HASH(*COLUMNS(* EXCLUDE (a, b))) FROM t",
+    ] {
+        let generated = transpile(sql, DialectType::DuckDB, DialectType::DuckDB);
+        assert!(generated.contains("*COLUMNS(* EXCLUDE ("), "{generated}");
+        assert_eq!(generated, sql);
+    }
+}

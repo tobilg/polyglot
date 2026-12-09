@@ -100,3 +100,19 @@ fn create_view_accepts_sql_security_after_comment() {
         Some("c"),
     );
 }
+
+#[test]
+fn duckdb_view_preserves_grouping_of_set_operation_body() {
+    for body in [
+        "(SELECT 1 AS a) UNION ALL (SELECT 2)",
+        "((SELECT 1 AS a) UNION ALL (SELECT 2))",
+        "(SELECT 1 AS a)",
+        "(SELECT 1 AS a) UNION ALL (SELECT 2) ORDER BY a LIMIT 1",
+    ] {
+        let sql = format!("CREATE VIEW v AS {body}");
+        let expr = polyglot_sql::parse_one(&sql, DialectType::DuckDB).unwrap();
+        let generated = generate(&expr, DialectType::DuckDB).unwrap();
+        assert_eq!(generated, sql);
+        polyglot_sql::parse_one(&generated, DialectType::DuckDB).unwrap();
+    }
+}

@@ -132,6 +132,8 @@ pub struct ColumnLineageDatasetFacet {
     #[serde(rename = "_schemaURL")]
     pub schema_url: String,
     pub fields: BTreeMap<String, ColumnLineageField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dataset: Vec<OpenLineageInputField>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,15 +259,21 @@ pub fn openlineage_column_lineage(
         fields.insert(output_field.name, ColumnLineageField { input_fields });
     }
 
+    let facet = ColumnLineageDatasetFacet {
+        producer: options.producer.clone(),
+        schema_url: COLUMN_LINEAGE_FACET_SCHEMA_URL.to_string(),
+        fields,
+        dataset: dataset_column_lineage(
+            &analysis.query,
+            schema_mapping.as_ref().map(|s| s as &dyn Schema),
+            options,
+        )?,
+    };
     let mut outputs = vec![OpenLineageDataset::from(analysis.output.clone())];
-    attach_output_facets(&mut outputs[0], &analysis.output, options, &fields)?;
+    attach_output_facets(&mut outputs[0], &analysis.output, options, &facet)?;
 
     Ok(OpenLineageColumnLineageResult {
-        facet: ColumnLineageDatasetFacet {
-            producer: options.producer.clone(),
-            schema_url: COLUMN_LINEAGE_FACET_SCHEMA_URL.to_string(),
-            fields,
-        },
+        facet,
         inputs: analysis
             .inputs
             .into_iter()
@@ -766,17 +774,72 @@ fn collect_input_datasets(
     Ok(result)
 }
 
+fn dataset_column_lineage(
+    query: &Expression,
+    schema: Option<&dyn Schema>,
+    options: &OpenLineageOptions,
+) -> Result<Vec<OpenLineageInputField>> {
+    use crate::{ColumnUseContext as Use, ReferenceConfidence};
+    let dialect = options.dialect;
+    let prepared =
+        lineage::prepare_lineage_expression(query, schema, Some(dialect), schema.is_some());
+    let scope = crate::scope::build_scope_for_dialect(
+        prepared.as_ref().unwrap_or(query),
+        &Default::default(),
+        Some(dialect),
+    );
+    let uses = crate::query_analysis::lineage_column_uses(query, &scope, schema, dialect);
+    let mut inputs = BTreeMap::<_, BTreeSet<_>>::new();
+    for fact in uses {
+        let subtype = match fact.context {
+            Use::Join => "JOIN",
+            Use::Filter | Use::Having | Use::Qualify | Use::SetOperationFilter => "FILTER",
+            Use::Group | Use::Distinct => "GROUP_BY",
+            Use::WindowOrder | Use::WindowPartition | Use::WindowFrame => "WINDOW",
+            Use::Order | Use::AggregateOrder => "SORT",
+            Use::TableFunctionInput => continue,
+        };
+        for occurrence in fact.references {
+            let reference = occurrence.reference;
+            if reference.confidence != ReferenceConfidence::Resolved
+                || reference.source_kind != SourceKind::Table
+            {
+                continue;
+            }
+            if let Some(table) = reference.table {
+                let dataset = dataset_from_table_name(&table, options)?;
+                inputs
+                    .entry((dataset, reference.column))
+                    .or_default()
+                    .insert(subtype);
+            }
+        }
+    }
+    Ok(inputs
+        .into_iter()
+        .map(|((dataset, field), subtypes)| OpenLineageInputField {
+            name: dataset.name,
+            namespace: dataset.namespace,
+            field,
+            transformations: subtypes
+                .into_iter()
+                .map(|subtype| OpenLineageTransformation {
+                    type_: "INDIRECT".into(),
+                    subtype: subtype.into(),
+                    description: None,
+                    masking: Some(false),
+                })
+                .collect(),
+        })
+        .collect())
+}
+
 fn attach_output_facets(
     output: &mut OpenLineageDataset,
     output_id: &OpenLineageDatasetId,
     options: &OpenLineageOptions,
-    fields: &BTreeMap<String, ColumnLineageField>,
+    column_lineage: &ColumnLineageDatasetFacet,
 ) -> Result<()> {
-    let column_lineage = ColumnLineageDatasetFacet {
-        producer: options.producer.clone(),
-        schema_url: COLUMN_LINEAGE_FACET_SCHEMA_URL.to_string(),
-        fields: fields.clone(),
-    };
     output.facets.insert(
         "columnLineage".to_string(),
         serde_json::to_value(column_lineage).map_err(openlineage_serialization_error)?,
@@ -1243,6 +1306,54 @@ mod tests {
             serde_json::from_str(r#"{"producer":"polyglot","dialect":"postgres"}"#)
                 .expect("options");
         assert_eq!(options.dialect, DialectType::PostgreSQL);
+    }
+
+    #[test]
+    fn reports_dataset_dependencies_for_join_filter_and_group_by_all() {
+        let sql = "SELECT c.region, SUM(o.amount) AS revenue FROM erp.orders o JOIN erp.customers c ON c.id = o.customer_id WHERE o.status <> 'cancelled' GROUP BY ALL";
+        let opts = OpenLineageOptions {
+            dialect: DialectType::DuckDB,
+            ..options()
+        };
+        let result = openlineage_column_lineage(sql, &opts).unwrap();
+        let dataset: Vec<_> = result
+            .facet
+            .dataset
+            .iter()
+            .map(|field| {
+                assert_eq!(field.transformations.len(), 1);
+                let transform = &field.transformations[0];
+                assert_eq!(transform.type_, "INDIRECT");
+                (
+                    field.name.as_str(),
+                    field.field.as_str(),
+                    transform.subtype.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            dataset,
+            [
+                ("erp.customers", "id", "JOIN"),
+                ("erp.customers", "region", "GROUP_BY"),
+                ("erp.orders", "customer_id", "JOIN"),
+                ("erp.orders", "status", "FILTER"),
+            ]
+        );
+        assert_eq!(
+            result.outputs[0].facets["columnLineage"],
+            serde_json::to_value(&result.facet).unwrap()
+        );
+        let ast = crate::parse_one(sql, opts.dialect).unwrap();
+        let root = lineage::lineage("revenue", &ast, Some(opts.dialect), false).unwrap();
+        assert!(root.column_uses.iter().any(|fact| fact.context
+            == crate::ColumnUseContext::Filter
+            && fact
+                .references
+                .iter()
+                .any(|r| r.reference.table.as_deref() == Some("erp.orders")
+                    && r.reference.column == "status")));
+        assert_eq!(result.facet.fields["revenue"].input_fields.len(), 1);
     }
 
     #[test]

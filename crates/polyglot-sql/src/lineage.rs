@@ -90,6 +90,10 @@ pub struct LineageNode {
     pub source: Expression,
     /// Downstream nodes that depend on this one
     pub downstream: Vec<LineageNode>,
+    /// Clause-level dependencies for the query, populated on the root node.
+    #[cfg(feature = "generate")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_uses: Vec<crate::ColumnUseFact>,
     /// Optional source name (e.g., for derived tables)
     pub source_name: String,
     /// Semantic source kind for downstream consumers.
@@ -112,6 +116,8 @@ impl LineageNode {
             expression,
             source,
             downstream: Vec::new(),
+            #[cfg(feature = "generate")]
+            column_uses: Vec::new(),
             source_name: String::new(),
             source_kind: SourceKind::Unknown,
             source_alias: None,
@@ -329,6 +335,7 @@ pub fn lineage(
     let prepared = prepare_lineage_expression(sql, None, dialect, false)?;
     lineage_from_column_ref(
         ColumnRef::Name(column),
+        sql,
         &prepared,
         None,
         dialect,
@@ -346,6 +353,7 @@ pub fn lineage_at(
     let prepared = prepare_lineage_expression(sql, None, dialect, false)?;
     lineage_from_column_ref(
         ColumnRef::Index(ordinal),
+        sql,
         &prepared,
         None,
         dialect,
@@ -378,6 +386,7 @@ pub fn lineage_with_schema(
     let prepared = prepare_lineage_expression(sql, schema, dialect, true)?;
     lineage_from_column_ref(
         ColumnRef::Name(column),
+        sql,
         &prepared,
         schema,
         dialect,
@@ -396,6 +405,7 @@ pub fn lineage_at_with_schema(
     let prepared = prepare_lineage_expression(sql, schema, dialect, true)?;
     lineage_from_column_ref(
         ColumnRef::Index(ordinal),
+        sql,
         &prepared,
         schema,
         dialect,
@@ -419,7 +429,7 @@ pub fn output_columns_with_schema(
     query_output_from_expression(&prepared, dialect)
 }
 
-fn prepare_lineage_expression(
+pub(crate) fn prepare_lineage_expression(
     sql: &Expression,
     schema: Option<&dyn Schema>,
     dialect: Option<DialectType>,
@@ -452,13 +462,21 @@ fn prepare_lineage_expression(
 
 fn lineage_from_column_ref(
     column: ColumnRef<'_>,
+    _original: &Expression,
     sql: &Expression,
     schema: Option<&dyn Schema>,
     dialect: Option<DialectType>,
     trim_selects: bool,
 ) -> Result<LineageNode> {
     let scope = build_scope(sql);
-    to_node(column, scope, schema, dialect, "", "", "", trim_selects)
+    #[cfg(feature = "generate")]
+    let uses = crate::query_analysis::lineage_column_uses(
+        &lineage_normalized_expression(_original), &scope, schema, dialect.unwrap_or_default(),
+    );
+    let node = to_node(column, scope, schema, dialect, "", "", "", trim_selects)?;
+    #[cfg(feature = "generate")]
+    let node = LineageNode { column_uses: uses, ..node };
+    Ok(node)
 }
 
 fn lineage_normalized_expression(sql: &Expression) -> Expression {
@@ -620,11 +638,15 @@ pub(crate) fn expand_cte_stars_for_dialect(
                 continue;
             }
 
-            // Rewrite every SELECT arm, but derive the CTE's implicit output names
-            // from the leftmost arm only. Explicit CTE column aliases override those
-            // implicit names without preventing safe body expansion.
+            // Resolve stars before computing a name-aligned CTE's output layout.
             let implicit_columns =
                 rewrite_stars_in_query(&mut cte.this, &resolved_cte_columns, schema, dialect);
+            let implicit_columns = match crate::set_operation::set_operation_layout(
+                crate::scope::scope_query(&cte.this), dialect,
+            ) {
+                Ok(Some(layout)) => Some(layout.outputs.into_iter().map(|output| output.identifier.name).collect()),
+                _ => implicit_columns,
+            };
             if let Some(columns) = explicit_columns.or(implicit_columns) {
                 resolved_cte_columns.insert(cte_name, columns);
             }
@@ -969,6 +991,35 @@ struct SourceInfo {
     declared_columns: Vec<String>,
 }
 
+/// Visit relations that contribute output columns, in FROM/JOIN order. An
+/// unaliased join group exposes its members in the surrounding scope.
+fn visit_select_relations(select: &Select, mut visit: impl FnMut(&Expression)) {
+    fn relation(expr: &Expression, visit: &mut impl FnMut(&Expression)) {
+        match expr {
+            Expression::JoinedTable(group) if group.alias.is_none() => {
+                relation(&group.left, visit);
+                for join in &group.joins {
+                    if !is_semi_or_anti_join_kind(join.kind) {
+                        relation(&join.this, visit);
+                    }
+                }
+            }
+            Expression::Paren(paren) => relation(&paren.this, visit),
+            expr => visit(expr),
+        }
+    }
+    if let Some(from) = &select.from {
+        for expr in &from.expressions {
+            relation(expr, &mut visit);
+        }
+    }
+    for join in &select.joins {
+        if !is_semi_or_anti_join_kind(join.kind) {
+            relation(&join.this, &mut visit);
+        }
+    }
+}
+
 /// Extract source info (alias, normalized CTE name, fully-qualified name) from a
 /// SELECT's FROM and JOIN clauses in a single pass.
 fn get_select_sources(select: &Select, dialect: Option<DialectType>) -> Vec<SourceInfo> {
@@ -1100,21 +1151,11 @@ fn get_select_sources(select: &Select, dialect: Option<DialectType>) -> Vec<Sour
         }
     }
 
-    if let Some(from) = &select.from {
-        for expr in &from.expressions {
-            if let Some(info) = extract_source(expr, dialect) {
-                sources.push(info);
-            }
-        }
-    }
-    for join in &select.joins {
-        if is_semi_or_anti_join_kind(join.kind) {
-            continue;
-        }
-        if let Some(info) = extract_source(&join.this, dialect) {
+    visit_select_relations(select, |expr| {
+        if let Some(info) = extract_source(expr, dialect) {
             sources.push(info);
         }
-    }
+    });
     for lateral_view in &select.lateral_views {
         if let Some(info) = extract_source(
             &Expression::LateralView(Box::new(lateral_view.clone())),
@@ -3173,25 +3214,13 @@ fn source_names_from_from_join(scope: &Scope) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
 
     if let Expression::Select(select) = effective_expr {
-        if let Some(from) = &select.from {
-            for expr in &from.expressions {
-                if let Some(name) = relation_source_name(expr) {
-                    if !name.is_empty() && seen.insert(name.clone()) {
-                        names.push(name);
-                    }
-                }
-            }
-        }
-        for join in &select.joins {
-            if is_semi_or_anti_join_kind(join.kind) {
-                continue;
-            }
-            if let Some(name) = relation_source_name(&join.this) {
+        visit_select_relations(select, |expr| {
+            if let Some(name) = relation_source_name(expr) {
                 if !name.is_empty() && seen.insert(name.clone()) {
                     names.push(name);
                 }
             }
-        }
+        });
         for lateral_view in &select.lateral_views {
             if let Some(name) =
                 relation_source_name(&Expression::LateralView(Box::new(lateral_view.clone())))
@@ -5154,6 +5183,8 @@ select col_a from unioned";
                 Expression::Null(crate::expressions::Null),
                 Expression::Null(crate::expressions::Null),
             )],
+            #[cfg(feature = "generate")]
+            column_uses: Vec::new(),
             source_name: String::new(),
             source_kind: SourceKind::Unknown,
             source_alias: None,

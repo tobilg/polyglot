@@ -18,6 +18,20 @@ const DEFAULT_MAX_PARSER_DEPTH: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_MAX_PARSER_DEPTH: usize = 1_024;
 
+/// Keep recursive semantic passes and the AST clones/drops they perform on a
+/// sufficiently large native stack. Recursive entry points recheck the budget.
+#[cfg(feature = "semantic")]
+#[inline]
+pub(crate) fn with_optimizer_stack<T>(operation: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "stacker")]
+    {
+        let red_zone = if cfg!(debug_assertions) { 4 * 1024 * 1024 } else { 1024 * 1024 };
+        stacker::maybe_grow(red_zone, 8 * 1024 * 1024, operation)
+    }
+    #[cfg(not(feature = "stacker"))]
+    operation()
+}
+
 /// Per-call parsing options. An absent guard preserves dialect-specific defaults.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

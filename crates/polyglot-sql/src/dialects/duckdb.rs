@@ -2338,11 +2338,21 @@ impl DuckDBDialect {
                 f.args,
             )))),
 
-            // STRTOK_TO_ARRAY -> STR_SPLIT
-            "STRTOK_TO_ARRAY" => Ok(Expression::Function(Box::new(Function::new(
-                "STR_SPLIT".to_string(),
-                f.args,
-            )))),
+            "STRTOK_TO_ARRAY" if (1..=2).contains(&f.args.len()) => {
+                let mut args = f.args.into_iter();
+                let string = args.next().unwrap();
+                let delimiter = args.next().unwrap_or_else(|| Expression::string(" "));
+                let escaped = Expression::Function(Box::new(Function::new("REGEXP_ESCAPE", vec![delimiter])));
+                let concat = |left, right| Expression::DPipe(Box::new(crate::expressions::DPipe {
+                    this: Box::new(left),
+                    expression: Box::new(right),
+                    safe: None,
+                }));
+                // RE2's complement of Any is empty. Including it makes the class
+                // valid even for an empty delimiter, which keeps the entire token.
+                let pattern = concat(concat(Expression::string(r"[^\P{Any}"), escaped), Expression::string("]+"));
+                Ok(Expression::Function(Box::new(Function::new("REGEXP_EXTRACT_ALL", vec![string, pattern]))))
+            }
 
             // REGEXP_SPLIT -> STR_SPLIT_REGEX in DuckDB
             "REGEXP_SPLIT" => Ok(Expression::Function(Box::new(Function::new(

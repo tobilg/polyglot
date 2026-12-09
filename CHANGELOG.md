@@ -4,6 +4,50 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.6] - 2026-12-10
+
+### Added
+
+- Rust callers can use `transform_all_pruned` to skip entire subtrees during
+  an expression rewrite, for example to qualify columns outside a subquery.
+  ([#591](https://github.com/tobilg/polyglot/issues/591))
+- Column lineage reports query-level column uses on the root node. OpenLineage
+  records resolved join keys, filters, grouping keys, window inputs, and sort
+  keys as `INDIRECT` dependencies in the facet’s `dataset` field.
+  ([#601](https://github.com/tobilg/polyglot/issues/601))
+
+### Changed
+
+- Release packaging limits compiler memory use on Linux and macOS. Publishing
+  waits for all release builds to pass.
+
+### Fixed
+
+- SQLite-to-DuckDB translation preserves the `value` column of
+  `generate_series`. ClickHouse-to-DuckDB translation preserves the `number`
+  column and end-exclusive bounds of bounded `numbers` table functions.
+  ([#593](https://github.com/tobilg/polyglot/issues/593))
+- SQLite parsing rejects a parenthesized query immediately after `UNION`,
+  `INTERSECT`, or `EXCEPT`, as SQLite requires.
+  ([#594](https://github.com/tobilg/polyglot/issues/594))
+- Snowflake `STRTOK_TO_ARRAY` translated to DuckDB treats each delimiter
+  character as a separator and skips empty tokens.
+  ([#595](https://github.com/tobilg/polyglot/issues/595))
+- DuckDB lineage traces star projections through parenthesized joins and
+  includes columns introduced by a later branch of `UNION ALL BY NAME`.
+  This also applies to stars modified by `EXCLUDE` or `REPLACE`.
+  ([#597](https://github.com/tobilg/polyglot/issues/597))
+- DuckDB parses grouped `SEMI JOIN` and `ANTI JOIN` expressions with an
+  aliased subquery on the left, and view definitions with parenthesized
+  set-operation operands such as `CREATE VIEW v AS (SELECT 1) UNION ALL (SELECT 2)`.
+  ([#598](https://github.com/tobilg/polyglot/issues/598), [#599](https://github.com/tobilg/polyglot/issues/599))
+- DuckDB function arguments accept star modifiers in unpacked column lists,
+  such as `hash(*COLUMNS(* EXCLUDE (a)))`.
+  ([#600](https://github.com/tobilg/polyglot/issues/600))
+- Native query analysis with the Rust `stacker` feature grows the stack during
+  optimizer passes and scope construction for nested set operations on worker threads.
+  ([#602](https://github.com/tobilg/polyglot/issues/602))
+
 ## [0.14.5] - 2026-12-07
 
 ### Added
@@ -2605,6 +2649,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.6]: https://github.com/tobilg/polyglot/compare/v0.14.5...v0.14.6
 [0.14.5]: https://github.com/tobilg/polyglot/compare/v0.14.4...v0.14.5
 [0.14.4]: https://github.com/tobilg/polyglot/compare/v0.14.3...v0.14.4
 [0.14.3]: https://github.com/tobilg/polyglot/compare/v0.14.2...v0.14.3

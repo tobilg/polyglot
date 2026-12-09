@@ -542,27 +542,19 @@ impl Scope {
 
     /// Traverse all scopes in this tree (depth-first post-order)
     pub fn traverse(&self) -> Vec<&Scope> {
+        // Reverse preorder with reversed siblings yields the original
+        // children-first visitation order without recursive stack frames.
+        let mut pending = vec![self];
         let mut result = Vec::new();
-        self.traverse_impl(&mut result);
+        while let Some(scope) = pending.pop() {
+            result.push(scope);
+            pending.extend(&scope.cte_scopes);
+            pending.extend(&scope.union_scopes);
+            pending.extend(&scope.table_scopes);
+            pending.extend(&scope.subquery_scopes);
+        }
+        result.reverse();
         result
-    }
-
-    fn traverse_impl<'a>(&'a self, result: &mut Vec<&'a Scope>) {
-        // First traverse children
-        for scope in &self.cte_scopes {
-            scope.traverse_impl(result);
-        }
-        for scope in &self.union_scopes {
-            scope.traverse_impl(result);
-        }
-        for scope in &self.table_scopes {
-            scope.traverse_impl(result);
-        }
-        for scope in &self.subquery_scopes {
-            scope.traverse_impl(result);
-        }
-        // Then add self
-        result.push(self);
     }
 
     /// Count references to each scope in this tree
@@ -766,6 +758,10 @@ pub(crate) fn build_scope_for_dialect(
 }
 
 fn build_scope_impl(expression: &Expression, current_scope: &mut Scope) {
+    crate::guard::with_optimizer_stack(|| build_scope_node(expression, current_scope))
+}
+
+fn build_scope_node(expression: &Expression, current_scope: &mut Scope) {
     match expression {
         Expression::Prepare(prepare) => {
             build_scope_impl(&prepare.statement, current_scope);

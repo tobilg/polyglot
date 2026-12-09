@@ -192,19 +192,9 @@ fn qualify_query(
     inherited_ctes: &HashMap<String, SourceInfo>,
     outer: &[Scope],
 ) -> QualifyColumnsResult<Expression> {
-    #[cfg(feature = "stacker")]
-    {
-        let red_zone = if cfg!(debug_assertions) {
-            4 * 1024 * 1024
-        } else {
-            1024 * 1024
-        };
-        stacker::maybe_grow(red_zone, 8 * 1024 * 1024, || {
-            qualify_query_inner(expression, schema, options, inherited_ctes, outer)
-        })
-    }
-    #[cfg(not(feature = "stacker"))]
-    qualify_query_inner(expression, schema, options, inherited_ctes, outer)
+    crate::guard::with_optimizer_stack(|| {
+        qualify_query_inner(expression, schema, options, inherited_ctes, outer)
+    })
 }
 
 fn is_lateral_source(expression: &Expression) -> bool {

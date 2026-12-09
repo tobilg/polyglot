@@ -26,7 +26,7 @@ go get github.com/tobilg/polyglot/packages/go
 ```
 
 Go module releases use nested tags that match the root Polyglot release, for
-example `packages/go/v0.14.5`.
+example `packages/go/v0.14.6`.
 
 ## Native Library Setup
 

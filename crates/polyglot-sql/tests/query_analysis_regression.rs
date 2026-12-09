@@ -1030,3 +1030,45 @@ fn snowflake_cte_binding_respects_quoted_relation_case() {
         Some("s.u")
     );
 }
+
+#[test]
+fn parenthesized_join_star_lineage_through_by_name_ctes() {
+    let schema = serde_json::from_value(serde_json::json!({"tables": [
+        {"schema":"s","name":"o","columns":[{"name":"id","type":"INT"},{"name":"y","type":"INT"}]},
+        {"schema":"s","name":"p","columns":[{"name":"id","type":"INT"},{"name":"y","type":"INT"},{"name":"z","type":"INT"}]},
+        {"schema":"s","name":"c","columns":[{"name":"id","type":"INT"},{"name":"fix","type":"INT"}]}
+    ]})).unwrap();
+    let options = AnalyzeQueryOptions { dialect: DialectType::DuckDB, schema: Some(schema), ..Default::default() };
+    for (sql, expected) in [
+        ("WITH raw AS ((SELECT 'a' AS src, * FROM s.o) UNION ALL BY NAME (SELECT 'b' AS src, c.fix AS extra, f.* EXCLUDE (z) FROM (s.p AS f LEFT JOIN s.c AS c ON c.id = f.id))) SELECT r.y, r.id FROM raw AS r",
+         vec![vec!["s.o.y", "s.p.y"], vec!["s.o.id", "s.p.id"]]),
+        ("WITH a AS ((SELECT *, 1 AS k FROM s.o) UNION ALL BY NAME (SELECT *, 2 AS k FROM s.p)), b AS (SELECT a.* REPLACE (COALESCE(c.fix, a.y) AS y), 1 AS extra FROM (a LEFT JOIN s.c AS c ON c.id = a.id) WHERE a.k > 0) SELECT b.id, b.z, b.y FROM b",
+         vec![vec!["s.o.id","s.p.id"], vec!["s.p.z"], vec!["s.c.fix","s.o.y","s.p.y"]]),
+    ] {
+        let analysis = analyze_query(sql, options.clone()).unwrap();
+        let actual: Vec<Vec<_>> = analysis.projections.iter().map(|p| {
+            let mut columns: Vec<_> = p.upstream.iter().map(|r| format!("{}.{}", r.table.as_deref().unwrap_or("?"), r.column)).collect();
+            columns.sort();
+            columns
+        }).collect();
+        assert_eq!(actual, expected, "{sql}");
+    }
+}
+
+#[test]
+#[cfg(feature = "stacker")]
+fn worker_thread_can_analyze_set_operation() {
+    let projections = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let analysis = analyze_query(
+                "SELECT x FROM a UNION ALL SELECT x FROM b",
+                AnalyzeQueryOptions { dialect: DialectType::DuckDB, ..Default::default() },
+            ).unwrap();
+            analysis.projections.len()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(projections, 1);
+}

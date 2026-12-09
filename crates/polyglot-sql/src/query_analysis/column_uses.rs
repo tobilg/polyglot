@@ -11,7 +11,7 @@ use crate::scope::{scope_query, selected_reference_scope};
 pub(super) fn collect(
     original: &Scope,
     prepared: &Scope,
-    schema: Option<&MappingSchema>,
+    schema: Option<&dyn Schema>,
     dialect: DialectType,
     uncertain: &HashMap<(usize, usize), ReferenceConfidence>,
     guard: Option<ComplexityGuardOptions>,
@@ -43,7 +43,7 @@ struct LazyLineage<'a, 'schema> {
     scope: &'a Scope,
     inherited_ctes: &'a [&'a Scope],
     dialect: DialectType,
-    schema: &'schema MappingSchema,
+    schema: &'schema dyn Schema,
     lineage: std::cell::OnceCell<ScopedLineage<'schema>>,
 }
 
@@ -63,7 +63,7 @@ impl<'a, 'schema> std::ops::Deref for LazyLineage<'a, 'schema> {
 }
 
 struct Collector<'a> {
-    schema: &'a MappingSchema,
+    schema: &'a dyn Schema,
     dialect: DialectType,
     facts: Vec<ColumnUseFact>,
     uncertain: &'a HashMap<(usize, usize), ReferenceConfidence>,
@@ -1047,7 +1047,7 @@ fn merged_join_column(expression: &Expression, column: &str) -> bool {
 
 pub(super) fn collect_uncertain_occurrences(
     scope: &Scope,
-    schema: &MappingSchema,
+    schema: &dyn Schema,
     uncertain: &mut HashMap<(usize, usize), ReferenceConfidence>,
 ) {
     uncertain_in_scope(scope, schema, uncertain);
@@ -1067,7 +1067,7 @@ pub(super) fn collect_uncertain_occurrences(
 /// children, because a nested set operation is one scope per level.
 fn uncertain_in_scope(
     scope: &Scope,
-    schema: &MappingSchema,
+    schema: &dyn Schema,
     uncertain: &mut HashMap<(usize, usize), ReferenceConfidence>,
 ) {
     let selected = selected_reference_scope(scope);

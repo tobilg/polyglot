@@ -5015,6 +5015,8 @@ impl Parser {
                     && !self.check(TokenType::Union)
                     && !self.check(TokenType::Intersect)
                     && !self.check(TokenType::Except)
+                    && !self.check(TokenType::Semi)
+                    && !self.check(TokenType::Anti)
                     && !self.check(TokenType::Cross)
                     && !self.check(TokenType::Inner)
                     && !self.check(TokenType::Left)
@@ -5066,25 +5068,18 @@ impl Parser {
                     // Wrap inner in a subquery-like expression and parse set operation
                     let set_result = self.parse_set_operation(inner)?;
                     set_result
-                } else if self.check(TokenType::Cross)
-                    || self.check(TokenType::Outer)
-                    || self.check(TokenType::Inner)
-                    || self.check(TokenType::Left)
-                    || self.check(TokenType::Right)
-                    || self.check(TokenType::Full)
-                    || self.check(TokenType::Join)
-                {
-                    // This is a join: ((SELECT 1) CROSS JOIN (SELECT 2))
-                    let joins = self.parse_joins()?;
-                    let lateral_views = self.parse_lateral_views()?;
-                    Expression::JoinedTable(Box::new(JoinedTable {
-                        left: inner,
-                        joins,
-                        lateral_views,
-                        alias: None,
-                    }))
                 } else {
-                    inner
+                    let joins = self.parse_joins()?;
+                    if joins.is_empty() {
+                        inner
+                    } else {
+                        Expression::JoinedTable(Box::new(JoinedTable {
+                            left: inner,
+                            joins,
+                            lateral_views: self.parse_lateral_views()?,
+                            alias: None,
+                        }))
+                    }
                 };
 
                 // Handle ORDER BY, LIMIT, OFFSET after set operations inside parens
@@ -12492,8 +12487,18 @@ impl Parser {
         Ok(())
     }
 
+    fn check_compound_operand(&self) -> Result<()> {
+        if self.config.dialect == Some(crate::dialects::DialectType::SQLite)
+            && self.check(TokenType::LParen)
+        {
+            return Err(self.parse_error("SQLite requires a SELECT or VALUES clause after a compound operator"));
+        }
+        Ok(())
+    }
+
     /// Parse either a SELECT/VALUES query operand or a parenthesized query operand.
     fn parse_select_or_paren_select(&mut self) -> Result<Expression> {
+        self.check_compound_operand()?;
         self.with_parser_depth(|parser| parser.parse_select_or_paren_select_inner())
     }
 
@@ -21438,8 +21443,21 @@ impl Parser {
         }
 
         // Use parse_statement to handle SELECT, WITH...SELECT, or (SELECT...)
-        let query_parenthesized = self.check(TokenType::LParen);
-        let query = if self.check(TokenType::With) {
+        let mut query_parenthesized = self.check(TokenType::LParen);
+        let query = if query_parenthesized && self.config.dialect == Some(crate::dialects::DialectType::DuckDB) {
+            let query = self.parse_statement()?;
+            match query {
+                // Keep the existing representation for AS (SELECT ...). A
+                // grouped left operand instead belongs to the set operation.
+                Expression::Subquery(s) if s.order_by.is_none() && s.limit.is_none() && s.offset.is_none()
+                    && s.alias.is_none() && s.trailing_comments.is_empty() => s.this,
+                expr @ (Expression::Subquery(_) | Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_)) => {
+                    query_parenthesized = false;
+                    expr
+                }
+                _ => return Err(self.parse_error("Expected a query as the view body")),
+            }
+        } else if self.check(TokenType::With) {
             self.parse_statement()?
         } else if self.check(TokenType::From) {
             self.parse_from_first_query()?
@@ -37389,15 +37407,7 @@ impl Parser {
                     // Parse the argument: can be *, a regex string, or an array of column names
                     let arg = if self.check(TokenType::Star) {
                         self.skip(); // consume *
-                        Expression::Star(Star {
-                            ilike: None,
-                            table: None,
-                            except: None,
-                            replace: None,
-                            rename: None,
-                            trailing_comments: Vec::new(),
-                            span: None,
-                        })
+                        Expression::Star(self.parse_star_modifiers(None)?)
                     } else if let Some(lambda) = self.parse_function_lambda()? {
                         lambda
                     } else {
@@ -64618,6 +64628,7 @@ impl Parser {
         let by_name = self.match_token(TokenType::By) && self.match_identifier("NAME");
 
         // Parse the right side (SELECT or subquery)
+        self.check_compound_operand()?;
         let right = if self.check(TokenType::Select) {
             self.parse_select()?
         } else if self.match_token(TokenType::LParen) {

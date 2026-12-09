@@ -93,7 +93,10 @@ pub(super) fn normalize(
     };
     let expr = statements::normalize_root(expr, &context);
 
-    let expr = transform_recursive(expr, &|e| {
+    let expr = transform_recursive(expr, &|mut e| {
+        if target == DialectType::DuckDB && matches!(source, DialectType::SQLite | DialectType::ClickHouse) {
+            duckdb::normalize_series_relations(&mut e, source)?;
+        }
         // Source-bound nodes share the ordinary AST categories, but their lowering
         // must retain the semantics recorded by the parser through serialization.
         if e.source_dialect().is_some()

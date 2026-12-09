@@ -1109,3 +1109,23 @@ fn explain_children_participate_in_walks_and_transformations() {
     );
     assert!(ast.dfs().any(|n| matches!(n, Expression::Explain(_))));
 }
+
+#[test]
+fn pruned_transform_preserves_nested_query_and_rewrites_sibling() {
+    let rewritten = polyglot_sql::transform_all_pruned(
+        parse_one("SELECT a WHERE EXISTS (SELECT b FROM t)"),
+        &|node| {
+            Ok(match node {
+                Expression::Column(_) => Expression::column("changed"),
+                Expression::Exists(_) => panic!("visited pruned node"),
+                other => other,
+            })
+        },
+        &|node| !matches!(node, Expression::Exists(_)),
+    )
+    .unwrap();
+    assert_eq!(
+        generate_with_dialect(&rewritten, DialectType::PostgreSQL),
+        "SELECT changed WHERE EXISTS(SELECT b FROM t)"
+    );
+}

@@ -230,7 +230,7 @@ pub use traversal::{
     is_window_function,
     is_with,
     transform,
-    transform_all,
+    transform_all, transform_all_pruned,
     transform_map,
     BfsIter,
     DfsIter,

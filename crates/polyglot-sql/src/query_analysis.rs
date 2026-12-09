@@ -266,6 +266,10 @@ pub enum ProjectionNullability {
 
 /// Analyze a single SELECT or set-operation query.
 pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAnalysis> {
+    crate::guard::with_optimizer_stack(|| analyze_query_inner(sql, options))
+}
+
+fn analyze_query_inner(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAnalysis> {
     let mut expression = parse_one_with_options(
         sql,
         options.dialect,
@@ -418,12 +422,25 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         column_uses: column_uses::collect(
             &original_scope,
             &scope,
-            mapping_schema.as_ref(),
+            mapping_schema.as_ref().map(|s| s as &dyn Schema),
             options.dialect,
             &uncertain_columns,
             options.complexity_guard,
         ),
     })
+}
+
+pub(crate) fn lineage_column_uses(
+    original: &Expression,
+    prepared: &Scope,
+    schema: Option<&dyn Schema>,
+    dialect: DialectType,
+) -> Vec<ColumnUseFact> {
+    let original = build_scope_for_dialect(original, &HashMap::new(), Some(dialect));
+    let empty = MappingSchema::with_dialect(dialect);
+    let mut uncertain = HashMap::new();
+    column_uses::collect_uncertain_occurrences(&original, schema.unwrap_or(&empty), &mut uncertain);
+    column_uses::collect(&original, prepared, schema, dialect, &uncertain, None)
 }
 
 /// Name each unaliased derived table of a FROM or a JOIN, in any query of the
