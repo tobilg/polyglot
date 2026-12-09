@@ -4736,3 +4736,96 @@ fn distinct_bindings_and_generated_relation_aliases() {
         );
     }
 }
+
+#[test]
+fn duckdb_stars_over_parenthesized_joins_and_value_lists_expand() {
+    let schema: ValidationSchema = serde_json::from_value(json!({"tables": [
+        {"schema":"s","name":"t","columns":[{"name":"k","type":"INT"},{"name":"v","type":"INT"}]},
+        {"schema":"s","name":"u","columns":[{"name":"k","type":"INT"},{"name":"w","type":"INT"}]}
+    ]}))
+    .unwrap();
+    // Each projection as `name<-table.column`; DuckDB prints a stored view with
+    // every join in parentheses and a named VALUES list inside a subquery.
+    let projections = |sql: &str| -> Vec<String> {
+        let analysis = analyze_query(
+            sql,
+            AnalyzeQueryOptions {
+                dialect: DialectType::DuckDB,
+                schema: Some(schema.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        analysis
+            .projections
+            .iter()
+            .map(|projection| {
+                assert!(!projection.is_star, "{sql}");
+                let upstream: Vec<_> = projection
+                    .upstream
+                    .iter()
+                    .map(|source| {
+                        let table = source.table.as_deref().unwrap_or_default();
+                        format!("{table}.{}", source.column)
+                    })
+                    .collect();
+                let name = projection.name.as_deref().unwrap_or_default();
+                format!("{name}<-{}", upstream.join(","))
+            })
+            .collect()
+    };
+
+    for (sql, expected) in [
+        (
+            "SELECT y.*, c.w AS cw FROM (s.t AS y LEFT JOIN s.u AS c ON c.k = y.k)",
+            vec!["k<-s.t.k", "v<-s.t.v", "cw<-s.u.w"],
+        ),
+        (
+            "SELECT * FROM (s.t AS y LEFT JOIN s.u AS c ON c.k = y.k)",
+            vec!["k<-s.t.k", "v<-s.t.v", "k<-s.u.k", "w<-s.u.w"],
+        ),
+        (
+            "SELECT c.* FROM ((s.t AS y LEFT JOIN s.u AS c ON c.k = y.k) LEFT JOIN s.u AS d ON d.k = c.k)",
+            vec!["k<-s.u.k", "w<-s.u.w"],
+        ),
+        (
+            "SELECT * FROM s.u AS d JOIN (s.t AS y LEFT JOIN s.u AS c ON c.k = y.k) ON d.k = y.k",
+            vec!["k<-s.u.k", "w<-s.u.w", "k<-s.t.k", "v<-s.t.v", "k<-s.u.k", "w<-s.u.w"],
+        ),
+    ] {
+        assert_eq!(projections(sql), expected, "{sql}");
+    }
+
+    let names = |sql: &str| -> Vec<String> {
+        projections(sql)
+            .iter()
+            .map(|projection| projection.split("<-").next().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        names("SELECT * FROM (SELECT * FROM (VALUES (1, 2)) AS valueslist) AS v(a, b)"),
+        ["a", "b"]
+    );
+    assert_eq!(
+        names("SELECT * FROM (VALUES (1, 2)) AS t"),
+        ["col0", "col1"]
+    );
+    assert_eq!(
+        names("SELECT * FROM (VALUES (1, 2)) AS t(a)"),
+        ["a", "col1"]
+    );
+
+    // USING and NATURAL inside the parentheses merge the join column, as DuckDB does.
+    assert_eq!(
+        names("SELECT * FROM (s.t AS y LEFT JOIN s.u AS c USING (k))"),
+        ["k", "v", "w"]
+    );
+    assert_eq!(
+        names("SELECT * FROM ((s.t AS y LEFT JOIN s.u AS c USING (k)) JOIN s.u AS d USING (k))"),
+        ["k", "v", "w", "w"]
+    );
+    assert_eq!(
+        names("SELECT * FROM (s.t AS y NATURAL JOIN s.u AS c)"),
+        ["k", "v", "w"]
+    );
+}

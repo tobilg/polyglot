@@ -338,6 +338,7 @@ fn qualify_query_inner(
         };
         select.from = from;
         select.joins = joins;
+        lift_parenthesized_join(select);
         let mut resolver = Resolver::new(&scope, schema, infer_schema).with_outer_scopes(outer);
         let column_tables = expand_using(select, &scope, &mut resolver)?;
         if options.expand_alias_refs {
@@ -463,26 +464,67 @@ fn pivot_source_name(source: &Expression, explicit_alias: Option<&str>) -> Strin
     }
 }
 
+/// `FROM (a JOIN b ...) JOIN c ...` is the same join as `FROM a JOIN b ... JOIN c ...`.
+/// Written without the parentheses, the joins inside take part in USING and
+/// NATURAL expansion like any other join of the query.
+fn lift_parenthesized_join(select: &mut Select) {
+    loop {
+        let Some(from) = select.from.as_mut() else {
+            return;
+        };
+        let [only] = from.expressions.as_mut_slice() else {
+            return;
+        };
+        let mut inner = &*only;
+        while let Expression::Paren(paren) = inner {
+            inner = &paren.this;
+        }
+        let Expression::JoinedTable(joined) = inner else {
+            return;
+        };
+        if joined.alias.is_some() || !joined.lateral_views.is_empty() {
+            return;
+        }
+        let mut joined = joined.clone();
+        *only = joined.left;
+        joined.joins.append(&mut select.joins);
+        select.joins = joined.joins;
+    }
+}
+
 /// Get ordered source names from a SELECT's FROM + JOIN clauses.
 /// FROM tables come first, then JOIN tables in declaration order.
 fn get_ordered_source_names(select: &Select) -> Vec<String> {
     let mut ordered = Vec::new();
     if let Some(from) = &select.from {
         for expr in &from.expressions {
-            if let Some(name) = get_source_name(expr) {
-                ordered.push(name);
-            }
+            push_source_names(expr, &mut ordered);
         }
     }
-    for join in &select.joins {
-        if is_semi_or_anti_join_kind(join.kind) {
-            continue;
-        }
-        if let Some(name) = get_source_name(&join.this) {
-            ordered.push(name);
-        }
-    }
+    push_join_source_names(&select.joins, &mut ordered);
     ordered
+}
+
+/// The names a table expression brings into scope, in order. A join in
+/// parentheses without an alias, `(a JOIN b ON ...)`, brings the names of its
+/// members.
+fn push_source_names(expr: &Expression, ordered: &mut Vec<String>) {
+    match expr {
+        Expression::Paren(paren) => push_source_names(&paren.this, ordered),
+        Expression::JoinedTable(joined) if joined.alias.is_none() => {
+            push_source_names(&joined.left, ordered);
+            push_join_source_names(&joined.joins, ordered);
+        }
+        _ => ordered.extend(get_source_name(expr)),
+    }
+}
+
+fn push_join_source_names(joins: &[Join], ordered: &mut Vec<String>) {
+    for join in joins {
+        if !is_semi_or_anti_join_kind(join.kind) {
+            push_source_names(&join.this, ordered);
+        }
+    }
 }
 
 fn is_semi_or_anti_join_kind(kind: JoinKind) -> bool {
