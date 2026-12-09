@@ -469,20 +469,33 @@ fn get_ordered_source_names(select: &Select) -> Vec<String> {
     let mut ordered = Vec::new();
     if let Some(from) = &select.from {
         for expr in &from.expressions {
-            if let Some(name) = get_source_name(expr) {
-                ordered.push(name);
-            }
+            push_source_names(expr, &mut ordered);
         }
     }
-    for join in &select.joins {
-        if is_semi_or_anti_join_kind(join.kind) {
-            continue;
-        }
-        if let Some(name) = get_source_name(&join.this) {
-            ordered.push(name);
-        }
-    }
+    push_join_source_names(&select.joins, &mut ordered);
     ordered
+}
+
+/// The names a table expression brings into scope, in order. A join in
+/// parentheses without an alias, `(a JOIN b ON ...)`, brings the names of its
+/// members.
+fn push_source_names(expr: &Expression, ordered: &mut Vec<String>) {
+    match expr {
+        Expression::Paren(paren) => push_source_names(&paren.this, ordered),
+        Expression::JoinedTable(joined) if joined.alias.is_none() => {
+            push_source_names(&joined.left, ordered);
+            push_join_source_names(&joined.joins, ordered);
+        }
+        _ => ordered.extend(get_source_name(expr)),
+    }
+}
+
+fn push_join_source_names(joins: &[Join], ordered: &mut Vec<String>) {
+    for join in joins {
+        if !is_semi_or_anti_join_kind(join.kind) {
+            push_source_names(&join.this, ordered);
+        }
+    }
 }
 
 fn is_semi_or_anti_join_kind(kind: JoinKind) -> bool {

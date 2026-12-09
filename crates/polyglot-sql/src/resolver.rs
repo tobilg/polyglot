@@ -336,9 +336,11 @@ impl<'a> Resolver<'a> {
             .expressions
             .first()
             .map_or(0, |row| row.expressions.len());
-        let prefix = match self.dialect {
-            Some(DialectType::Snowflake) => "COLUMN",
-            Some(DialectType::PostgreSQL) => "column",
+        let (prefix, first) = match self.dialect {
+            Some(DialectType::Snowflake) => ("COLUMN", 1),
+            Some(DialectType::PostgreSQL) => ("column", 1),
+            // DuckDB names them col0, col1, …
+            Some(DialectType::DuckDB) => ("col", 0),
             // Default VALUES names are not standardized. Preserve explicit
             // aliases without inventing names for other dialects.
             _ => {
@@ -350,7 +352,7 @@ impl<'a> Resolver<'a> {
             }
         };
         apply_alias_columns(
-            (1..=width)
+            (first..first + width)
                 .map(|ordinal| format!("{prefix}{ordinal}"))
                 .collect(),
             &values.column_aliases,
