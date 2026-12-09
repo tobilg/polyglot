@@ -338,6 +338,7 @@ fn qualify_query_inner(
         };
         select.from = from;
         select.joins = joins;
+        lift_parenthesized_join(select);
         let mut resolver = Resolver::new(&scope, schema, infer_schema).with_outer_scopes(outer);
         let column_tables = expand_using(select, &scope, &mut resolver)?;
         if options.expand_alias_refs {
@@ -460,6 +461,34 @@ fn pivot_source_name(source: &Expression, explicit_alias: Option<&str>) -> Strin
             .unwrap_or_else(|| "_0".to_string()),
         Expression::Paren(paren) => pivot_source_name(&paren.this, explicit_alias),
         _ => "_0".to_string(),
+    }
+}
+
+/// `FROM (a JOIN b ...) JOIN c ...` is the same join as `FROM a JOIN b ... JOIN c ...`.
+/// Written without the parentheses, the joins inside take part in USING and
+/// NATURAL expansion like any other join of the query.
+fn lift_parenthesized_join(select: &mut Select) {
+    loop {
+        let Some(from) = select.from.as_mut() else {
+            return;
+        };
+        let [only] = from.expressions.as_mut_slice() else {
+            return;
+        };
+        let mut inner = &*only;
+        while let Expression::Paren(paren) = inner {
+            inner = &paren.this;
+        }
+        let Expression::JoinedTable(joined) = inner else {
+            return;
+        };
+        if joined.alias.is_some() || !joined.lateral_views.is_empty() {
+            return;
+        }
+        let mut joined = joined.clone();
+        *only = joined.left;
+        joined.joins.append(&mut select.joins);
+        select.joins = joined.joins;
     }
 }
 

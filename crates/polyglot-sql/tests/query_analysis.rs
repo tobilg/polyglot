@@ -4814,4 +4814,18 @@ fn duckdb_stars_over_parenthesized_joins_and_value_lists_expand() {
         names("SELECT * FROM (VALUES (1, 2)) AS t(a)"),
         ["a", "col1"]
     );
+
+    // USING and NATURAL inside the parentheses merge the join column, as DuckDB does.
+    assert_eq!(
+        names("SELECT * FROM (s.t AS y LEFT JOIN s.u AS c USING (k))"),
+        ["k", "v", "w"]
+    );
+    assert_eq!(
+        names("SELECT * FROM ((s.t AS y LEFT JOIN s.u AS c USING (k)) JOIN s.u AS d USING (k))"),
+        ["k", "v", "w", "w"]
+    );
+    assert_eq!(
+        names("SELECT * FROM (s.t AS y NATURAL JOIN s.u AS c)"),
+        ["k", "v", "w"]
+    );
 }
