@@ -25,7 +25,11 @@ const DEFAULT_MAX_PARSER_DEPTH: usize = 1_024;
 pub(crate) fn with_optimizer_stack<T>(operation: impl FnOnce() -> T) -> T {
     #[cfg(feature = "stacker")]
     {
-        let red_zone = if cfg!(debug_assertions) { 4 * 1024 * 1024 } else { 1024 * 1024 };
+        let red_zone = if cfg!(debug_assertions) {
+            4 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
         stacker::maybe_grow(red_zone, 8 * 1024 * 1024, operation)
     }
     #[cfg(not(feature = "stacker"))]

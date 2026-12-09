@@ -471,11 +471,17 @@ fn lineage_from_column_ref(
     let scope = build_scope(sql);
     #[cfg(feature = "generate")]
     let uses = crate::query_analysis::lineage_column_uses(
-        &lineage_normalized_expression(_original), &scope, schema, dialect.unwrap_or_default(),
+        &lineage_normalized_expression(_original),
+        &scope,
+        schema,
+        dialect.unwrap_or_default(),
     );
     let node = to_node(column, scope, schema, dialect, "", "", "", trim_selects)?;
     #[cfg(feature = "generate")]
-    let node = LineageNode { column_uses: uses, ..node };
+    let node = LineageNode {
+        column_uses: uses,
+        ..node
+    };
     Ok(node)
 }
 
@@ -642,9 +648,16 @@ pub(crate) fn expand_cte_stars_for_dialect(
             let implicit_columns =
                 rewrite_stars_in_query(&mut cte.this, &resolved_cte_columns, schema, dialect);
             let implicit_columns = match crate::set_operation::set_operation_layout(
-                crate::scope::scope_query(&cte.this), dialect,
+                crate::scope::scope_query(&cte.this),
+                dialect,
             ) {
-                Ok(Some(layout)) => Some(layout.outputs.into_iter().map(|output| output.identifier.name).collect()),
+                Ok(Some(layout)) => Some(
+                    layout
+                        .outputs
+                        .into_iter()
+                        .map(|output| output.identifier.name)
+                        .collect(),
+                ),
                 _ => implicit_columns,
             };
             if let Some(columns) = explicit_columns.or(implicit_columns) {

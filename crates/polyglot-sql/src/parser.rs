@@ -12491,7 +12491,9 @@ impl Parser {
         if self.config.dialect == Some(crate::dialects::DialectType::SQLite)
             && self.check(TokenType::LParen)
         {
-            return Err(self.parse_error("SQLite requires a SELECT or VALUES clause after a compound operator"));
+            return Err(self.parse_error(
+                "SQLite requires a SELECT or VALUES clause after a compound operator",
+            ));
         }
         Ok(())
     }
@@ -21444,14 +21446,26 @@ impl Parser {
 
         // Use parse_statement to handle SELECT, WITH...SELECT, or (SELECT...)
         let mut query_parenthesized = self.check(TokenType::LParen);
-        let query = if query_parenthesized && self.config.dialect == Some(crate::dialects::DialectType::DuckDB) {
+        let query = if query_parenthesized
+            && self.config.dialect == Some(crate::dialects::DialectType::DuckDB)
+        {
             let query = self.parse_statement()?;
             match query {
                 // Keep the existing representation for AS (SELECT ...). A
                 // grouped left operand instead belongs to the set operation.
-                Expression::Subquery(s) if s.order_by.is_none() && s.limit.is_none() && s.offset.is_none()
-                    && s.alias.is_none() && s.trailing_comments.is_empty() => s.this,
-                expr @ (Expression::Subquery(_) | Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_)) => {
+                Expression::Subquery(s)
+                    if s.order_by.is_none()
+                        && s.limit.is_none()
+                        && s.offset.is_none()
+                        && s.alias.is_none()
+                        && s.trailing_comments.is_empty() =>
+                {
+                    s.this
+                }
+                expr @ (Expression::Subquery(_)
+                | Expression::Union(_)
+                | Expression::Intersect(_)
+                | Expression::Except(_)) => {
                     query_parenthesized = false;
                     expr
                 }

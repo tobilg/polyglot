@@ -183,7 +183,9 @@ fn qualify_tables_inner(
     strategy: NormalizationStrategy,
     next_alias: &mut impl FnMut() -> String,
 ) -> Expression {
-    crate::guard::with_optimizer_stack(|| qualify_tables_node(expression, options, strategy, next_alias))
+    crate::guard::with_optimizer_stack(|| {
+        qualify_tables_node(expression, options, strategy, next_alias)
+    })
 }
 
 fn qualify_tables_node(

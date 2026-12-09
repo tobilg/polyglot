@@ -1038,7 +1038,11 @@ fn parenthesized_join_star_lineage_through_by_name_ctes() {
         {"schema":"s","name":"p","columns":[{"name":"id","type":"INT"},{"name":"y","type":"INT"},{"name":"z","type":"INT"}]},
         {"schema":"s","name":"c","columns":[{"name":"id","type":"INT"},{"name":"fix","type":"INT"}]}
     ]})).unwrap();
-    let options = AnalyzeQueryOptions { dialect: DialectType::DuckDB, schema: Some(schema), ..Default::default() };
+    let options = AnalyzeQueryOptions {
+        dialect: DialectType::DuckDB,
+        schema: Some(schema),
+        ..Default::default()
+    };
     for (sql, expected) in [
         ("WITH raw AS ((SELECT 'a' AS src, * FROM s.o) UNION ALL BY NAME (SELECT 'b' AS src, c.fix AS extra, f.* EXCLUDE (z) FROM (s.p AS f LEFT JOIN s.c AS c ON c.id = f.id))) SELECT r.y, r.id FROM raw AS r",
          vec![vec!["s.o.y", "s.p.y"], vec!["s.o.id", "s.p.id"]]),
@@ -1063,8 +1067,12 @@ fn worker_thread_can_analyze_set_operation() {
         .spawn(|| {
             let analysis = analyze_query(
                 "SELECT x FROM a UNION ALL SELECT x FROM b",
-                AnalyzeQueryOptions { dialect: DialectType::DuckDB, ..Default::default() },
-            ).unwrap();
+                AnalyzeQueryOptions {
+                    dialect: DialectType::DuckDB,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             analysis.projections.len()
         })
         .unwrap()

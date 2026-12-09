@@ -103,7 +103,10 @@ fn grouped_semi_and_anti_joins_after_aliased_subqueries() {
         let sql = format!("SELECT e.id FROM ((SELECT id FROM o) AS e {kind} JOIN (SELECT id FROM p) AS q ON q.id = e.id)");
         let expression = parse_one(&sql, DialectType::DuckDB).unwrap();
         let generated = generate(&expression, DialectType::DuckDB).unwrap();
-        assert!(generated.contains(&format!("AS e {kind} JOIN")), "{generated}");
+        assert!(
+            generated.contains(&format!("AS e {kind} JOIN")),
+            "{generated}"
+        );
         parse_one(&generated, DialectType::DuckDB).unwrap();
     }
 }

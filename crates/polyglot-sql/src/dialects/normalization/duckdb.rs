@@ -565,7 +565,9 @@ fn normalize_series_relation(relation: &mut Expression, source: DialectType) -> 
         Expression::Alias(alias) => &mut alias.this,
         other => &mut *other,
     };
-    let Expression::Function(func) = inner else { return Ok(()) };
+    let Expression::Function(func) = inner else {
+        return Ok(());
+    };
     let (table, column) = match source {
         DialectType::SQLite if func.name.eq_ignore_ascii_case("generate_series") => {
             if func.args.len() == 1 {
@@ -575,11 +577,15 @@ fn normalize_series_relation(relation: &mut Expression, source: DialectType) -> 
         }
         DialectType::ClickHouse if func.name.eq_ignore_ascii_case("numbers") => {
             if !(1..=3).contains(&func.args.len()) {
-                return Err(crate::error::Error::unsupported("unbounded or invalid numbers() table function", "DuckDB"));
+                return Err(crate::error::Error::unsupported(
+                    "unbounded or invalid numbers() table function",
+                    "DuckDB",
+                ));
             }
             if func.args.len() >= 2 {
                 let limit = std::mem::replace(&mut func.args[1], Expression::number(0));
-                func.args[1] = Expression::Add(Box::new(BinaryOp::new(func.args[0].clone(), limit)));
+                func.args[1] =
+                    Expression::Add(Box::new(BinaryOp::new(func.args[0].clone(), limit)));
             }
             func.name = "RANGE".into();
             ("numbers", "number")

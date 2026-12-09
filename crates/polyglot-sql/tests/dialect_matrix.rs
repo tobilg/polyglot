@@ -7386,9 +7386,21 @@ fn duckdb_listagg_inline_ordering() {
 fn series_table_functions_preserve_source_columns_and_bounds() {
     use DialectType::{ClickHouse, DuckDB, SQLite};
     for (source, sql, expected) in [
-        (SQLite, "SELECT value FROM generate_series(1, 2)", "SELECT value FROM GENERATE_SERIES(1, 2) AS generate_series(value)"),
-        (ClickHouse, "SELECT number FROM numbers(1, 2)", "SELECT number FROM RANGE(1, 1 + 2) AS numbers(number)"),
-        (ClickHouse, "SELECT s.number FROM numbers(0) AS s", "SELECT s.number FROM RANGE(0, 0) AS s(number)"),
+        (
+            SQLite,
+            "SELECT value FROM generate_series(1, 2)",
+            "SELECT value FROM GENERATE_SERIES(1, 2) AS generate_series(value)",
+        ),
+        (
+            ClickHouse,
+            "SELECT number FROM numbers(1, 2)",
+            "SELECT number FROM RANGE(1, 1 + 2) AS numbers(number)",
+        ),
+        (
+            ClickHouse,
+            "SELECT s.number FROM numbers(0) AS s",
+            "SELECT s.number FROM RANGE(0, 0) AS s(number)",
+        ),
     ] {
         assert_eq!(transpile(sql, source, DuckDB), expected);
     }
@@ -7420,8 +7432,13 @@ fn snowflake_strtok_array_extracts_nonempty_tokens_in_duckdb() {
         ("s, NULL", "s", "NULL"),
     ] {
         let sql = format!("SELECT STRTOK_TO_ARRAY({args})");
-        let expected = format!(r"SELECT REGEXP_EXTRACT_ALL({input}, '[^\P{{Any}}' || REGEXP_ESCAPE({delimiter}) || ']+')");
-        assert_eq!(transpile(&sql, DialectType::Snowflake, DialectType::DuckDB), expected);
+        let expected = format!(
+            r"SELECT REGEXP_EXTRACT_ALL({input}, '[^\P{{Any}}' || REGEXP_ESCAPE({delimiter}) || ']+')"
+        );
+        assert_eq!(
+            transpile(&sql, DialectType::Snowflake, DialectType::DuckDB),
+            expected
+        );
     }
 }
 

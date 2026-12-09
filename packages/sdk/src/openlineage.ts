@@ -46,7 +46,16 @@ export interface OpenLineageWarning {
 
 export interface OpenLineageTransformation {
   type: 'DIRECT' | 'INDIRECT' | string;
-  subtype: 'IDENTITY' | 'TRANSFORMATION' | 'AGGREGATION' | 'JOIN' | 'FILTER' | 'GROUP_BY' | 'WINDOW' | 'SORT' | string;
+  subtype:
+    | 'IDENTITY'
+    | 'TRANSFORMATION'
+    | 'AGGREGATION'
+    | 'JOIN'
+    | 'FILTER'
+    | 'GROUP_BY'
+    | 'WINDOW'
+    | 'SORT'
+    | string;
   description?: string;
   masking?: boolean;
 }

@@ -2649,7 +2649,9 @@ fn annotate_scoped_expression_with_outer(
     dialect: Option<DialectType>,
     outer: Option<&dyn Schema>,
 ) -> OutputColumns {
-    crate::guard::with_optimizer_stack(|| annotate_scoped_expression_inner(expression, parent, dialect, outer))
+    crate::guard::with_optimizer_stack(|| {
+        annotate_scoped_expression_inner(expression, parent, dialect, outer)
+    })
 }
 
 fn annotate_scoped_expression_inner(

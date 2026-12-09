@@ -501,7 +501,11 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-pub fn transform_all_pruned<F, P>(expr: Expression, fun: &F, descend: &P) -> crate::Result<Expression>
+pub fn transform_all_pruned<F, P>(
+    expr: Expression,
+    fun: &F,
+    descend: &P,
+) -> crate::Result<Expression>
 where
     F: Fn(Expression) -> crate::Result<Expression>,
     P: Fn(&Expression) -> bool,
