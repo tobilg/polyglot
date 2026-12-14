@@ -65,20 +65,25 @@ class BaselineTests(unittest.TestCase):
 
 class FinalGateTests(unittest.TestCase):
     def test_publication_requires_all_builds_budgets_and_size_gate(self):
-        workflows = ci.BENCHMARKS.parent / ".github/workflows"
-        workflow = (workflows / "ci.yml").read_text()
+        workflow = (ci.BENCHMARKS.parent / ".github/workflows/ci.yml").read_text()
         jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        benchmark = jobs["build-performance"]
+        self.assertIn("if: github.event_name == 'push'", benchmark)
+        self.assertIn("python3 scripts/benchmark_build.py", benchmark)
+        self.assertNotIn("continue-on-error", benchmark)
         for name in ("publish-pypi", "publish-crate", "publish-npm", "publish-ffi-assets", "tag-go-module"):
             self.assertRegex(jobs[name], r"(?m)^    needs: release-ready$")
+        self.assertIn("if: github.ref == 'refs/heads/main'", jobs["main-ready"])
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", jobs["release-ready"])
         for name in ("main-ready", "release-ready"):
-            self.assertIn("uses: ./.github/workflows/final-checks.yml", jobs[name])
             self.assertIn("build-performance", jobs[name])
             self.assertNotIn("always()", jobs[name])
+            self.assertNotIn("continue-on-error", jobs[name])
         for build in ("sdk-build", "go-sdk", "go-sdk-release-artifact",
                       "verify-python-distributions", "prepare-release-assets"):
             self.assertIn(build, jobs["release-ready"])
         self.assertIn("dist/release-sizes.json", jobs["publish-ffi-assets"])
-        final = (workflows / "final-checks.yml").read_text()
-        self.assertIn("python3 scripts/check_release_sizes.py", final)
-        self.assertNotIn("continue-on-error", final)
-        self.assertNotIn("--record", final)
+        self.assertIn("steps: &check-artifact-sizes", jobs["main-ready"])
+        self.assertIn("steps: *check-artifact-sizes", jobs["release-ready"])
+        self.assertIn("python3 scripts/check_release_sizes.py", jobs["main-ready"])
+        self.assertNotIn("--record", jobs["main-ready"])

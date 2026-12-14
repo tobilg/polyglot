@@ -1,10 +1,10 @@
 # Build and release checks
 
-The [CI workflow](../.github/workflows/ci.yml) runs the downstream benchmark
-on pushes to `main` and version tags. Once the builds pass, `main-ready` or
-`release-ready` runs the [artifact size gate](../.github/workflows/final-checks.yml).
-All publishers depend on `release-ready`. PRs run the script tests through
-`make check-consistency` without benchmarking a release build.
+The [CI workflow](../.github/workflows/ci.yml) runs `build-performance` on
+pushes to `main` and version tags (`v*`). Once the benchmark and builds pass,
+`main-ready` checks artifact sizes on `main` and `release-ready` checks them
+on tags. All publishers depend on `release-ready`. PRs run the script tests
+through `make check-consistency` without benchmarking a release build.
 
 | Increase from baseline | Warn at | Fail at |
 | --- | ---: | ---: |
@@ -15,8 +15,7 @@ All publishers depend on `release-ready`. PRs run the script tests through
 
 ## Downstream build
 
-The [benchmark workflow](../.github/workflows/build-performance.yml) also runs
-nightly and on manual dispatch. The [wrapper](downstream-wrapper/Cargo.toml)
+The [downstream wrapper](downstream-wrapper/Cargo.toml)
 reproduces the features and release settings from
 [#605](https://github.com/tobilg/polyglot/issues/605). The benchmark uses
 Ubuntu 24.04, two Cargo jobs, a fresh target directory, and the repository's

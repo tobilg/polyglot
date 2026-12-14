@@ -58,7 +58,59 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: ./.github/workflows/build-performance.yml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      # A first run, expired history, or a new toolchain needs a comparable
+      # baseline. Build this revision only when no matching sample exists.
+      - uses: actions/checkout@v7
+        with:
+          ref: 37da4e4696a1f22ecbb53185e234447ca6ae1737 # 0.14.7
+          path: target/build-reference
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Cache dependency sources
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+          key: build-probe-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Fetch recent successful main measurements
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_baselines.py history target/build-history
+
+      - name: Check clean downstream build time, memory and sizes
+        run: |
+          python3 scripts/benchmark_build.py --history target/build-history \
+            --reference target/build-reference --output target/build-budget
+
+      - name: Upload Cargo timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-timings
+          path: target/build-budget/*.html
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Save successful build metrics
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-budget-metrics
+          path: target/build-budget/metrics.json
+          if-no-files-found: error
+          retention-days: 90
 
   # All four suites run for PRs, main pushes, and release tags alike.
   rust-test-suite:
@@ -620,12 +672,66 @@ jobs:
   main-ready:
     if: github.ref == 'refs/heads/main'
     needs: [build-performance, sdk-build, go-sdk, python-fast-check, wasi-module]
-    uses: ./.github/workflows/final-checks.yml
+    runs-on: ubuntu-24.04
+    steps: &check-artifact-sizes
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Fetch the previous release's size baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_baselines.py release target/previous-sizes.json
+
+      - name: Download the SDK distribution
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: target/sdk
+
+      - name: Download the verified native libraries and WASI module
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: target/assets
+
+      - name: Download the verified Python wheels
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v8
+        with:
+          pattern: python-wheels-*
+          merge-multiple: true
+          path: target/wheels
+
+      - name: Download the tested WASI module on main
+        if: github.ref == 'refs/heads/main'
+        uses: actions/download-artifact@v8
+        with:
+          name: polyglot-sql-wasi
+          path: target/assets
+
+      - name: Compare uncompressed artifact sizes
+        run: |
+          args=(--wheels target/wheels)
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then args=(--main); fi
+          python3 scripts/check_release_sizes.py --assets target/assets --wasm target/sdk \
+            --baseline target/previous-sizes.json --output target/release-sizes.json "${args[@]}"
+
+      - name: Save the verified sizes for the next release
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-sizes
+          path: target/release-sizes.json
+          if-no-files-found: error
 
   release-ready:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-performance, sdk-build, go-sdk, go-sdk-release-artifact, verify-python-distributions, prepare-release-assets]
-    uses: ./.github/workflows/final-checks.yml
+    runs-on: ubuntu-24.04
+    steps: *check-artifact-sizes
 
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v')
