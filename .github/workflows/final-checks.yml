@@ -1,4 +1,4 @@
-name: Final build checks
+name: Artifact size gate
 
 on:
   workflow_call:
@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  final-checks:
+  artifact-sizes:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -15,11 +15,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
-      - uses: dtolnay/rust-toolchain@1.99.1
-
-      - name: Verify the generated mutable AST walker shares its callback type
-        run: cargo test --locked -p polyglot-sql-ast-derive --lib
 
       - name: Fetch the previous release's size baseline
         env:

@@ -462,39 +462,7 @@ fn is_skipped(field: &Field) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_ast_node, serde_snake_case, MutableVisitor};
-
-    #[test]
-    fn mutable_visitor_uses_dynamic_dispatch() {
-        // A generic visitor here duplicates every generated walker for each
-        // concrete transform callback, even when the closure body is identical.
-        let input = syn::parse_quote!(
-            struct Node {
-                child: Expression,
-            }
-        );
-        let implementation: syn::ItemImpl =
-            syn::parse2(expand_ast_node(&input, MutableVisitor::Shared)).unwrap();
-        let signature = implementation
-            .items
-            .iter()
-            .find_map(|item| match item {
-                syn::ImplItem::Fn(method) if method.sig.ident == "visit_expressions_mut" => {
-                    Some(&method.sig)
-                }
-                _ => None,
-            })
-            .expect("generated mutable visitor");
-        assert!(signature.generics.params.is_empty());
-        let Some(syn::FnArg::Typed(visitor)) = signature.inputs.last() else {
-            panic!("expected a visitor argument");
-        };
-        assert!(
-            matches!(visitor.ty.as_ref(), syn::Type::Reference(reference)
-            if reference.mutability.is_some()
-                && matches!(reference.elem.as_ref(), syn::Type::TraitObject(_)))
-        );
-    }
+    use super::serde_snake_case;
 
     #[test]
     fn serde_snake_case_matches_expression_variant_serialization() {

@@ -2,7 +2,7 @@
 
 The [CI workflow](../.github/workflows/ci.yml) runs the downstream benchmark
 on pushes to `main` and version tags. Once the builds pass, `main-ready` or
-`release-ready` runs the [final checks](../.github/workflows/final-checks.yml).
+`release-ready` runs the [artifact size gate](../.github/workflows/final-checks.yml).
 All publishers depend on `release-ready`. PRs run the script tests through
 `make check-consistency` without benchmarking a release build.
 
@@ -39,15 +39,12 @@ python3 scripts/benchmark_build.py --history target/build-history \
   --reference "$REFERENCE" --output target/build-budget
 ```
 
-## Final checks
+## Artifact size gate
 
-- The derive tests enforce a non-generic mutable AST visitor. The core
-  implementation and generated code must agree on the callback signature.
-  The original derive remains available for older 0.14.x consumers.
-- Main compares the SDK's WASM and the WASI module. Release tags also check
-  the static and shared libraries inside each of the five native archives
-  and the total unpacked bytes of each Python wheel. A new ABI is compared
-  with the largest previous wheel on that platform and emits a warning.
+Main compares the SDK's WASM and the WASI module. Release tags also check
+the static and shared libraries inside each of the five native archives
+and the total unpacked bytes of each Python wheel. A new ABI is compared
+with the largest previous wheel on that platform and emits a warning.
 
 CI reads `release-sizes.json` from the preceding stable GitHub release. The
 first baseline, [v0.14.6](release-sizes-v0.14.6.json), was measured from the

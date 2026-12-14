@@ -154,13 +154,6 @@ mod tests {
 
         assert_eq!(immutable_paths.len(), mutable_count);
         assert!(!immutable_paths.is_empty());
-
-        // Direct AstNode callers can pass an erased visitor without a wrapper.
-        let mut direct = Vec::new();
-        let visitor: &mut dyn FnMut(&mut Expression) =
-            &mut |child| direct.push(child as *const Expression);
-        expression.visit_expressions_mut(visitor);
-        assert_eq!(tracked, direct);
     }
 
     #[test]

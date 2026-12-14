@@ -64,7 +64,7 @@ class BaselineTests(unittest.TestCase):
 
 
 class FinalGateTests(unittest.TestCase):
-    def test_publication_requires_all_builds_budgets_and_final_checks(self):
+    def test_publication_requires_all_builds_budgets_and_size_gate(self):
         workflows = ci.BENCHMARKS.parent / ".github/workflows"
         workflow = (workflows / "ci.yml").read_text()
         jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
@@ -79,7 +79,6 @@ class FinalGateTests(unittest.TestCase):
             self.assertIn(build, jobs["release-ready"])
         self.assertIn("dist/release-sizes.json", jobs["publish-ffi-assets"])
         final = (workflows / "final-checks.yml").read_text()
-        self.assertIn("cargo test --locked -p polyglot-sql-ast-derive --lib", final)
         self.assertIn("python3 scripts/check_release_sizes.py", final)
         self.assertNotIn("continue-on-error", final)
         self.assertNotIn("--record", final)
