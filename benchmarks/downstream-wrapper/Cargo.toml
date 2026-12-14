@@ -1,0 +1,22 @@
+# Model the downstream release build from #605, independently of our release profiles.
+[workspace]
+
+[package]
+name = "polyglot-build-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies.polyglot-sql]
+path = "../../crates/polyglot-sql"
+default-features = false
+features = ["all-dialects", "transpile", "semantic", "openlineage", "diff", "stacker"]
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 16
+panic = "unwind"

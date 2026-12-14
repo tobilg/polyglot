@@ -684,7 +684,7 @@ lint-sdk:
 
 # Keep release metadata, public dialect lists, and active documentation synchronized.
 check-consistency:
-	python3 -m unittest scripts.tests.test_check_project_consistency
+	python3 -m unittest discover -s scripts/tests
 	python3 scripts/check_project_consistency.py
 
 docs-check: check-consistency

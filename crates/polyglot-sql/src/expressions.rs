@@ -38,6 +38,14 @@ pub use explain::*;
 #[cfg(feature = "bindings")]
 use ts_rs::TS;
 
+// Select the shared walker for all AST declarations here and in submodules.
+// The derive crate retains its original AstNode macro for older 0.14.x clients.
+mod polyglot_sql_ast_derive {
+    #[cfg(target_os = "wasi")]
+    pub use ::polyglot_sql_ast_derive::deserialize_payloads_with;
+    pub use ::polyglot_sql_ast_derive::SharedAstNode as AstNode;
+}
+
 /// Helper function for serde default value
 fn default_true() -> bool {
     true

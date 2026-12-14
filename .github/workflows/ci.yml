@@ -52,6 +52,14 @@ jobs:
       - name: Check project consistency
         run: make check-consistency
 
+  build-performance:
+    if: github.event_name == 'push'
+    needs: quality
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/build-performance.yml
+
   # All four suites run for PRs, main pushes, and release tags alike.
   rust-test-suite:
     name: rust-test (${{ matrix.suite }})
@@ -607,12 +615,17 @@ jobs:
           assert polyglot_sql.transpile("SELECT 1", read="postgres", write="postgres") == ["SELECT 1"]
           PY
 
+  # Main produces SDK/WASI modules. Tags additionally build the native
+  # archives and Python wheels. Only the tag gate can unblock publication.
+  main-ready:
+    if: github.ref == 'refs/heads/main'
+    needs: [build-performance, sdk-build, go-sdk, python-fast-check, wasi-module]
+    uses: ./.github/workflows/final-checks.yml
+
   release-ready:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [sdk-build, go-sdk, go-sdk-release-artifact, verify-python-distributions, prepare-release-assets]
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "All release builds and checks passed."
+    needs: [build-performance, sdk-build, go-sdk, go-sdk-release-artifact, verify-python-distributions, prepare-release-assets]
+    uses: ./.github/workflows/final-checks.yml
 
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -897,6 +910,11 @@ jobs:
           name: release-assets
           path: dist
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-sizes
+          path: dist
+
       - name: Attach assets to GitHub release
         uses: softprops/action-gh-release@v2
         with:
@@ -905,6 +923,7 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.sha256
+            dist/release-sizes.json
             dist/polyglot_sql_wasi.wasm
             dist/polyglot_sql_wasi.wasm.sha256
 

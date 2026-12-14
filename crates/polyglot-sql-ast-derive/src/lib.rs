@@ -40,18 +40,49 @@ pub fn deserialize_payloads_with(attribute: TokenStream, item: TokenStream) -> T
     quote!(#input).into()
 }
 
+/// Older 0.14.x releases can resolve a newer derive crate through Cargo.
+/// Their private AstNode trait requires a generic mutable method.
 #[proc_macro_derive(AstNode, attributes(ast))]
-/// Derive immutable and mutable expression-child visitors for an AST payload.
 pub fn derive_ast_node(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_ast_node(&input).into()
+    expand_ast_node(&input, MutableVisitor::Legacy).into()
 }
 
-fn expand_ast_node(input: &DeriveInput) -> proc_macro2::TokenStream {
+/// Generate a single mutable walker per AST type, shared by every callback.
+#[proc_macro_derive(SharedAstNode, attributes(ast))]
+pub fn derive_shared_ast_node(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_ast_node(&input, MutableVisitor::Shared).into()
+}
+
+enum MutableVisitor {
+    Legacy,
+    Shared,
+}
+
+fn expand_ast_node(input: &DeriveInput, visitor: MutableVisitor) -> proc_macro2::TokenStream {
     let name = &input.ident;
     let immutable = node_visitor(input, false, true);
     let untracked = node_visitor(input, false, false);
-    let mutable = node_visitor(input, true, false);
+    let body = node_visitor(input, true, false);
+    let mutable = match visitor {
+        MutableVisitor::Legacy => quote! {
+            fn visit_expressions_mut<F>(&mut self, visitor: &mut F)
+            where
+                F: FnMut(&mut crate::expressions::Expression),
+            {
+                #body
+            }
+        },
+        MutableVisitor::Shared => quote! {
+            fn visit_expressions_mut(
+                &mut self,
+                visitor: &mut dyn FnMut(&mut crate::expressions::Expression),
+            ) {
+                #body
+            }
+        },
+    };
     let serialized_variant_names = if name == "Expression" {
         if let Data::Enum(data) = &input.data {
             let names = data.variants.iter().map(|variant| {
@@ -96,15 +127,7 @@ fn expand_ast_node(input: &DeriveInput) -> proc_macro2::TokenStream {
                 #untracked
             }
 
-            fn visit_expressions_mut<F>(
-                &mut self,
-                visitor: &mut F,
-            )
-            where
-                F: FnMut(&mut crate::expressions::Expression),
-            {
-                #mutable
-            }
+            #mutable
         }
 
         #serialized_variant_names
@@ -439,7 +462,39 @@ fn is_skipped(field: &Field) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::serde_snake_case;
+    use super::{expand_ast_node, serde_snake_case, MutableVisitor};
+
+    #[test]
+    fn mutable_visitor_uses_dynamic_dispatch() {
+        // A generic visitor here duplicates every generated walker for each
+        // concrete transform callback, even when the closure body is identical.
+        let input = syn::parse_quote!(
+            struct Node {
+                child: Expression,
+            }
+        );
+        let implementation: syn::ItemImpl =
+            syn::parse2(expand_ast_node(&input, MutableVisitor::Shared)).unwrap();
+        let signature = implementation
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::ImplItem::Fn(method) if method.sig.ident == "visit_expressions_mut" => {
+                    Some(&method.sig)
+                }
+                _ => None,
+            })
+            .expect("generated mutable visitor");
+        assert!(signature.generics.params.is_empty());
+        let Some(syn::FnArg::Typed(visitor)) = signature.inputs.last() else {
+            panic!("expected a visitor argument");
+        };
+        assert!(
+            matches!(visitor.ty.as_ref(), syn::Type::Reference(reference)
+            if reference.mutability.is_some()
+                && matches!(reference.elem.as_ref(), syn::Type::TraitObject(_)))
+        );
+    }
 
     #[test]
     fn serde_snake_case_matches_expression_variant_serialization() {

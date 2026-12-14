@@ -35,9 +35,9 @@ pub(crate) trait AstNode {
     where
         F: FnMut(&[ChildPathSegment], &'ast Expression);
 
-    fn visit_expressions_mut<F>(&mut self, visitor: &mut F)
-    where
-        F: FnMut(&mut Expression);
+    /// Keep the callback type erased here so every caller shares one generated
+    /// walker per AST type, even inside generic transforms (#605).
+    fn visit_expressions_mut(&mut self, visitor: &mut dyn FnMut(&mut Expression));
 }
 
 pub(crate) fn for_each_child<'ast>(
@@ -52,9 +52,6 @@ pub(crate) fn for_each_child_mut(
     expression: &mut Expression,
     mut visitor: impl FnMut(&mut Expression),
 ) {
-    // Share the generated AST walker across callbacks. Otherwise each closure
-    // in a generic transform instantiates the entire walker for every transform type.
-    let mut visitor: &mut dyn FnMut(&mut Expression) = &mut visitor;
     expression.visit_expressions_mut(&mut visitor);
 }
 
@@ -157,6 +154,13 @@ mod tests {
 
         assert_eq!(immutable_paths.len(), mutable_count);
         assert!(!immutable_paths.is_empty());
+
+        // Direct AstNode callers can pass an erased visitor without a wrapper.
+        let mut direct = Vec::new();
+        let visitor: &mut dyn FnMut(&mut Expression) =
+            &mut |child| direct.push(child as *const Expression);
+        expression.visit_expressions_mut(visitor);
+        assert_eq!(tracked, direct);
     }
 
     #[test]
