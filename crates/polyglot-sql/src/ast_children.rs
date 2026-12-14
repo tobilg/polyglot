@@ -52,6 +52,9 @@ pub(crate) fn for_each_child_mut(
     expression: &mut Expression,
     mut visitor: impl FnMut(&mut Expression),
 ) {
+    // Share the generated AST walker across callbacks. Otherwise each closure
+    // in a generic transform instantiates the entire walker for every transform type.
+    let mut visitor: &mut dyn FnMut(&mut Expression) = &mut visitor;
     expression.visit_expressions_mut(&mut visitor);
 }
 

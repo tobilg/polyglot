@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.7] - 2026-12-14
+
+### Fixed
+
+- Release builds of `polyglot-sql` compile faster and produce smaller libraries
+  than in 0.14.5 and 0.14.6. Transform callbacks now share a single mutable
+  AST walker, avoiding duplicate code generation.
+  ([#605](https://github.com/tobilg/polyglot/issues/605))
+
 ## [0.14.6] - 2026-12-10
 
 ### Added
@@ -2649,6 +2658,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.7]: https://github.com/tobilg/polyglot/compare/v0.14.6...v0.14.7
 [0.14.6]: https://github.com/tobilg/polyglot/compare/v0.14.5...v0.14.6
 [0.14.5]: https://github.com/tobilg/polyglot/compare/v0.14.4...v0.14.5
 [0.14.4]: https://github.com/tobilg/polyglot/compare/v0.14.3...v0.14.4
