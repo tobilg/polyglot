@@ -1,5 +1,6 @@
 //! Structured execution-plan inspection, shared by the supported SQL dialects.
 
+use super::polyglot_sql_ast_derive;
 use super::*;
 use crate::dialects::DialectType;
 
