@@ -264,6 +264,70 @@ fn transpile_preserves_nested_ctes() {
     assert_eq!(generated, [sql]);
 }
 
+/// Transpile Hive to PostgreSQL on a 1 MiB thread. Hive sources run
+/// `move_ctes_to_top_level`, which must not overflow on deep input.
+fn transpile_hive_on_small_stack(sql: String) -> Vec<String> {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            polyglot_sql::transpile(&sql, DialectType::Hive, DialectType::PostgreSQL)
+                .expect("deep query below the depth guard should transpile")
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn cte_hoisting_handles_deep_derived_tables_on_small_stack() {
+    let mut sql = "SELECT 1 AS a".to_owned();
+    for level in 0..250 {
+        sql = format!("SELECT * FROM ({sql}) AS q{level} WHERE a > 0");
+    }
+    assert_eq!(transpile_hive_on_small_stack(sql).len(), 1);
+}
+
+// Without stacker the nested CTE lists are cloned on the caller's stack.
+#[cfg(feature = "stacker")]
+#[test]
+fn cte_hoisting_handles_deep_ctes_in_ctes_on_small_stack() {
+    let mut sql = "SELECT 1 AS a".to_owned();
+    for level in 0..500 {
+        sql = format!("WITH q{level} AS ({sql}) SELECT * FROM q{level}");
+    }
+    let generated = transpile_hive_on_small_stack(sql);
+    assert_eq!(generated.len(), 1);
+    assert!(generated[0].starts_with("WITH "), "{}", &generated[0][..80]);
+    assert_eq!(generated[0].matches("WITH ").count(), 1);
+}
+
+#[test]
+fn cte_hoisting_moves_nested_ctes_to_top_level() {
+    let cases = [
+        (
+            "SELECT * FROM (WITH t AS (SELECT 1 AS c) SELECT c FROM t) AS s",
+            "WITH t AS (SELECT 1 AS c) SELECT * FROM (SELECT c FROM t) AS s",
+        ),
+        (
+            "WITH b AS (WITH a AS (SELECT 1 AS c) SELECT c FROM a) SELECT * FROM b",
+            "WITH a AS (SELECT 1 AS c), b AS (SELECT c FROM a) SELECT * FROM b",
+        ),
+        (
+            "SELECT * FROM s JOIN (WITH t AS (SELECT 1 AS c) SELECT c FROM t) AS u ON s.c = u.c",
+            "WITH t AS (SELECT 1 AS c) SELECT * FROM s JOIN (SELECT c FROM t) AS u ON s.c = u.c",
+        ),
+        (
+            "SELECT * FROM (WITH RECURSIVE t AS (SELECT 1 AS c) SELECT c FROM t) AS s",
+            "WITH RECURSIVE t AS (SELECT 1 AS c) SELECT * FROM (SELECT c FROM t) AS s",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let generated =
+            polyglot_sql::transpile(sql, DialectType::Hive, DialectType::PostgreSQL).unwrap();
+        assert_eq!(generated, [expected], "{sql}");
+    }
+}
+
 #[test]
 fn transform_handles_deep_subquery_chain_without_large_stack() {
     let expr = build_deep_subquery_chain(2_000);

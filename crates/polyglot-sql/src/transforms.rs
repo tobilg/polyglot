@@ -2429,17 +2429,18 @@ pub fn eliminate_full_outer_join(expr: Expression) -> Result<Expression> {
 /// Reference: `transforms.py:664-700`
 pub fn move_ctes_to_top_level(expr: Expression) -> Result<Expression> {
     match expr {
-        Expression::Select(mut select) => {
+        Expression::Select(select) => {
             // Phase 1: Collect CTEs from nested subqueries (not inside CTE definitions)
             let mut collected_ctes: Vec<crate::expressions::Cte> = Vec::new();
             let mut has_recursive = false;
 
-            collect_nested_ctes(
-                &Expression::Select(select.clone()),
-                &mut collected_ctes,
-                &mut has_recursive,
-                true,
-            );
+            // Walk the query by reference. Cloning it here would deep-copy the whole
+            // tree with the derived, unguarded recursive `Clone`.
+            let expr = Expression::Select(select);
+            collect_nested_ctes(&expr, &mut collected_ctes, &mut has_recursive, true);
+            let Expression::Select(mut select) = expr else {
+                unreachable!("expr was built from a Select above")
+            };
 
             // Phase 2: Flatten CTEs nested inside top-level CTE definitions
             // This handles: WITH c AS (WITH b AS (...) SELECT ...) -> WITH b AS (...), c AS (SELECT ...)
@@ -2529,10 +2530,28 @@ fn collect_ctes_from_cte_body(
                 // Recursively collect from this CTE's body first (depth-first)
                 collect_ctes_from_cte_body(&cte.this, collected, has_recursive);
                 // Then add this CTE itself
-                collected.push(cte.clone());
+                collected.push(clone_with_stack(cte));
             }
         }
     }
+}
+
+/// Clone a CTE or CTE list on a stacker segment. The derived `Clone` recurses
+/// once per nesting level and never re-checks the stack, so the red zone is the
+/// whole segment; the parser's AST depth guard normally bounds how deep the
+/// copy can go. Unoptimized frames are much larger.
+fn clone_with_stack<T: Clone>(value: &T) -> T {
+    #[cfg(feature = "stacker")]
+    {
+        let stack_size = if cfg!(debug_assertions) {
+            32 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        stacker::maybe_grow(stack_size, stack_size, || value.clone())
+    }
+    #[cfg(not(feature = "stacker"))]
+    value.clone()
 }
 
 /// Strip WITH clauses from CTE body expressions
@@ -2604,7 +2623,7 @@ fn collect_nested_ctes(
                     if with.recursive {
                         *has_recursive = true;
                     }
-                    collected.extend(with.ctes.clone());
+                    collected.extend(clone_with_stack(&with.ctes));
                 }
             }
 
