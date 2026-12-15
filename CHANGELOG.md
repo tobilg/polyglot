@@ -39,9 +39,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - DuckDB accepts sample sizes without parentheses in `TABLESAMPLE`, including
   `TABLESAMPLE 10 PERCENT` and `TABLESAMPLE 10%`.
   ([#613](https://github.com/tobilg/polyglot/issues/613))
-- The downstream build benchmark excludes the commit under test from its
-  baseline, even when a release tag points to a commit already measured on
-  `main`.
+- CI compares downstream build time, memory and library sizes against the
+  latest stable release tag on the same runner. Release builds use the
+  preceding stable tag, and comparisons skip the commit under test.
 
 ## [0.14.8] - 2026-12-15
 

@@ -45,22 +45,38 @@ class BaselineTests(unittest.TestCase):
             self.assertIn("v0.14.7", run.call_args.args[0])
             self.assertTrue(run.call_args.kwargs["check"])
 
-    def test_history_excludes_failed_unrelated_and_expired_runs(self):
-        def fake_api(path):
-            if path.startswith("actions/workflows/ci.yml/runs?"):
-                self.assertIn("branch=main&event=push&status=success", path)
-                return {"workflow_runs": [{"id": i} for i in [3, 5, 6]]}
-            return {"artifacts": [
-                {"workflow_run": {"id": i}, "expired": i == 5,
-                 "name": "build-budget-metrics" if i != 3 else "other"}
-                for i in [2, 3, 5, 6]
-            ]}
+    def resolve(self, refs, ref="refs/heads/main", candidate="candidate"):
+        output = self.root / "output"
+        listing = "".join(f"{sha}\trefs/tags/{tag}\n" for tag, sha in refs.items())
+        with (
+            patch.dict(os.environ, GITHUB_REF=ref, GITHUB_SHA=candidate),
+            patch.object(ci.subprocess, "check_output", return_value=listing),
+        ):
+            ci.reference(output)
+        return dict(line.split("=") for line in output.read_text().splitlines())
 
-        with patch.object(ci, "api", side_effect=fake_api), patch.object(ci.subprocess, "run") as run:
-            ci.history(self.root)
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0][:4], ["gh", "run", "download", "6"])
-        self.assertTrue(run.call_args.kwargs["check"])
+    def test_main_uses_latest_stable_tag_and_peels_annotated_tags(self):
+        refs = {
+            "v1.2.9": "old",
+            "v1.2.10": "tag-object",
+            "v1.2.10^{}": "commit",
+            "v1.2.11-rc.1": "rc",
+            "packages/go/v2.0.0": "module",
+        }
+        self.assertEqual(self.resolve(refs), {"tag": "v1.2.10", "sha": "commit"})
+
+    def test_main_skips_tags_pointing_to_candidate(self):
+        refs = {"v1.2.8": "old", "v1.2.9": "candidate",
+                "v1.2.10": "tag-object", "v1.2.10^{}": "candidate"}
+        self.assertEqual(self.resolve(refs), {"tag": "v1.2.8", "sha": "old"})
+
+    def test_tag_rerun_excludes_current_and_later_versions(self):
+        refs = {"v1.2.9": "old", "v1.2.10": "candidate", "v1.2.11": "latest"}
+        self.assertEqual(self.resolve(refs, "refs/tags/v1.2.10"), {"tag": "v1.2.9", "sha": "old"})
+
+    def test_no_distinct_stable_reference_fails(self):
+        with self.assertRaisesRegex(ValueError, "No previous stable release"):
+            self.resolve({"v1.0.0": "candidate", "v2.0.0-beta": "rc"})
 
 
 class FinalGateTests(unittest.TestCase):
@@ -69,7 +85,11 @@ class FinalGateTests(unittest.TestCase):
         jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
         benchmark = jobs["build-performance"]
         self.assertIn("if: github.event_name == 'push'", benchmark)
-        self.assertIn("python3 scripts/benchmark_build.py", benchmark)
+        self.assertIn('ci_baselines.py reference "$GITHUB_OUTPUT"', benchmark)
+        self.assertIn("ref: ${{ steps.reference.outputs.sha }}", benchmark)
+        self.assertIn('--reference-tag "${{ steps.reference.outputs.tag }}"', benchmark)
+        self.assertIn("python3 scripts/benchmark_build.py --reference target/build-reference", benchmark)
+        self.assertNotIn("--history", benchmark)
         self.assertNotIn("continue-on-error", benchmark)
         for name in ("publish-pypi", "publish-crate", "publish-npm", "publish-ffi-assets", "tag-go-module"):
             self.assertRegex(jobs[name], r"(?m)^    needs: release-ready$")

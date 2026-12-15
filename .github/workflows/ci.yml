@@ -55,27 +55,26 @@ jobs:
   build-performance:
     if: github.event_name == 'push'
     needs: quality
-    permissions:
-      contents: read
-      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
-      # A first run, expired history, or a new toolchain needs a comparable
-      # baseline. Build this revision only when no matching sample exists.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Resolve latest stable release tag for comparison
+        id: reference
+        run: python3 scripts/ci_baselines.py reference "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
-          ref: 37da4e4696a1f22ecbb53185e234447ca6ae1737 # 0.14.7
+          ref: ${{ steps.reference.outputs.sha }}
           path: target/build-reference
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@1.99.1
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
 
       - name: Cache dependency sources
         uses: actions/cache@v5
@@ -85,15 +84,10 @@ jobs:
             ~/.cargo/git/db
           key: build-probe-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
-      - name: Fetch recent successful main measurements
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_baselines.py history target/build-history
-
       - name: Check clean downstream build time, memory and sizes
         run: |
-          python3 scripts/benchmark_build.py --history target/build-history \
-            --reference target/build-reference --output target/build-budget
+          python3 scripts/benchmark_build.py --reference target/build-reference \
+            --reference-tag "${{ steps.reference.outputs.tag }}" --output target/build-budget
 
       - name: Upload Cargo timings
         if: always()

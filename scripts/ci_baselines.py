@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read build measurements and release size manifests using GitHub CLI."""
+"""Resolve release tags for the build benchmark and download release size manifests."""
 
 import argparse
 import json
@@ -18,26 +18,6 @@ def api(path):
     return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"]))
 
 
-def history(directory):
-    # Only trust successful main pushes from this workflow. PRs and failed
-    # candidates must never set the budget for a future build.
-    runs = api("actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=10")
-    successful = {run["id"] for run in runs["workflow_runs"]}
-    name = "build-budget-metrics"
-    recent = api(f"actions/artifacts?name={name}&per_page=100")
-    directory.mkdir(parents=True, exist_ok=True)
-    for artifact in recent["artifacts"]:
-        run_id = (artifact.get("workflow_run") or {}).get("id")
-        if run_id in successful and artifact["name"] == name and not artifact["expired"]:
-            destination = directory / f"{run_id:020d}"
-            subprocess.run(
-                ["gh", "run", "download", str(run_id), "--name", name,
-                 "--dir", str(destination), "--repo", os.environ["GITHUB_REPOSITORY"]],
-                check=True,
-            )
-            successful.remove(run_id)
-
-
 def version(tag):
     match = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)(?:[-+][\w.+-]+)?", tag)
     if not match:
@@ -45,14 +25,11 @@ def version(tag):
     return tuple(map(int, match[1].split(".")))
 
 
-def previous_release(releases, ref):
-    # A tag rerun must never use its own assets, even if a publisher already ran.
+def previous_tag(tags, ref):
+    # Tag reruns must exclude both the version under test and any later tags.
     current = version(ref.removeprefix("refs/tags/")) if ref.startswith("refs/tags/") else None
     candidates = []
-    for release in releases:
-        if release["draft"] or release["prerelease"]:
-            continue
-        tag = release["tag_name"]
+    for tag in tags:
         if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
             continue
         if current is None or version(tag) < current:
@@ -60,6 +37,34 @@ def previous_release(releases, ref):
     if not candidates:
         raise ValueError("No previous stable release found")
     return max(candidates, key=version)
+
+
+def previous_release(releases, ref):
+    tags = (r["tag_name"] for r in releases if not r["draft"] and not r["prerelease"])
+    return previous_tag(tags, ref)
+
+
+def reference(destination):
+    # The candidate checkout is shallow. Resolve annotated tags to their
+    # peeled commit IDs and pin the checkout to the exact commit we selected.
+    listing = subprocess.check_output(
+        ["git", "ls-remote", "--tags", "origin", "refs/tags/v*"], text=True
+    )
+    refs = {}
+    for line in listing.splitlines():
+        sha, name = line.split()
+        refs[name.removeprefix("refs/tags/")] = sha
+    commits = {
+        tag: refs.get(tag + "^{}", sha)
+        for tag, sha in refs.items() if not tag.endswith("^{}")
+    }
+    candidate = os.environ["GITHUB_SHA"]
+    tags = (tag for tag, sha in commits.items() if sha != candidate)
+    tag = previous_tag(tags, os.environ["GITHUB_REF"])
+    print(f"Using downstream build reference {tag} ({commits[tag]})")
+    with destination.open("a") as output:
+        print(f"tag={tag}", file=output)
+        print(f"sha={commits[tag]}", file=output)
 
 
 def release(destination):
@@ -82,10 +87,10 @@ def release(destination):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("history", "release"))
+    parser.add_argument("kind", choices=("reference", "release"))
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
-    if args.kind == "history":
-        history(args.destination)
+    if args.kind == "reference":
+        reference(args.destination)
     else:
         release(args.destination)

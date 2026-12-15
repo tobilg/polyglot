@@ -8,7 +8,6 @@ import math
 import os
 from pathlib import Path
 import shutil
-import statistics
 import subprocess
 import tempfile
 import time
@@ -18,7 +17,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "benchmarks/downstream-wrapper"
 JOBS = 2
-# Percentage increases over the median of recent successful main builds.
+# Percentage increases over the release built on this runner.
 LIMITS = {
     "static_bytes": (5, 15),
     "shared_bytes": (5, 15),
@@ -90,23 +89,6 @@ def validate(metrics):
             raise ValueError(f"Invalid build metric {key}={value!r}")
 
 
-def history_samples(directory, context):
-    samples = []
-    current_sha = os.environ.get("GITHUB_SHA")
-    for path in sorted(directory.rglob("*.json"), reverse=True):
-        data = json.loads(path.read_text())
-        # A release tag can point to a commit already measured on main.
-        # Comparing that commit to itself only measures runner variability.
-        if current_sha and data.get("sha") == current_sha:
-            continue
-        if data.get("context") == context:
-            validate(data["metrics"])
-            samples.append(data["metrics"])
-            if len(samples) == 5:
-                break
-    return samples
-
-
 def severity(name, value, baseline):
     warn, fail = LIMITS[name]
     if value * 100 >= baseline * (100 + fail):
@@ -116,23 +98,15 @@ def severity(name, value, baseline):
     return "ok"
 
 
-def benchmark(history, reference, output):
+def benchmark(reference, output, reference_tag):
     output.mkdir(parents=True, exist_ok=True)
     context = build_context()
-    samples = history_samples(history, context)
-    if samples:
-        origin = f"median of {len(samples)} comparable main builds"
-        baseline = {k: statistics.median(s[k] for s in samples) for k in LIMITS}
-    else:
-        if reference is None:
-            raise ValueError("No matching build history. Provide a reference checkout with --reference.")
-        origin = "clean reference build on this runner"
-        baseline = measure(reference, output, "reference")
-        validate(baseline)
+    baseline = measure(reference, output, "reference")
+    validate(baseline)
 
     summary = [
         "## Downstream build budgets",
-        f"Baseline from {origin}. See the uploaded Cargo timing reports for details.",
+        f"Baseline from {reference_tag} built on this runner. See the uploaded Cargo timing reports for details.",
         "",
         "| Run | Metric | Baseline | Actual | Change | Warn / fail | Result |",
         "| --- | --- | ---: | ---: | ---: | ---: | --- |",
@@ -167,15 +141,20 @@ def benchmark(history, reference, output):
             print(f"::{level}::Downstream build {name} is {metrics[name]} vs {baseline[name]} baseline.")
     if errors:
         return 1
-    sample = {"context": context, "metrics": metrics, "sha": os.environ.get("GITHUB_SHA")}
+    sample = {
+        "context": context,
+        "metrics": metrics,
+        "sha": os.environ.get("GITHUB_SHA"),
+        "reference": {"tag": reference_tag, "metrics": baseline},
+    }
     (output / "metrics.json").write_text(json.dumps(sample, indent=2) + "\n")
     return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--history", type=Path, required=True, help="Main builds named by run number")
-    parser.add_argument("--reference", type=Path, help="Fallback checkout for a cold start")
+    parser.add_argument("--reference", type=Path, required=True, help="Checkout of the release to compare")
+    parser.add_argument("--reference-tag", required=True, help="Release tag shown in the report")
     parser.add_argument("--output", type=Path, default=Path("target/build-budget"))
     args = parser.parse_args()
-    raise SystemExit(benchmark(args.history, args.reference, args.output))
+    raise SystemExit(benchmark(args.reference, args.output, args.reference_tag))

@@ -23,21 +23,23 @@ Rust toolchain. It fetches locked dependencies before starting the timer.
 The summary reports wall time, peak RSS in KiB, and the resulting static and
 shared library sizes. Download the `build-timings` artifact for Cargo's reports.
 
-The baseline is the median of up to five compatible measurements from the
-last ten successful main pushes. The runner OS, compiler, job count and
-wrapper must match. CI excludes measurements of the commit under test so a
-release tag cannot set its own baseline through a prior push to main.
-If no compatible measurements remain, CI builds the pinned 0.14.7 revision
-on the same runner first.
-A timing failure alone triggers one clean retry. Size or memory failures
-block immediately. Only successful main pushes contribute to future baselines.
+On `main`, CI selects the highest stable `vX.Y.Z` tag by version number.
+Version-tag builds select the highest stable version below the tag under
+test, including on reruns. CI skips tags pointing to the candidate commit
+and fails if no eligible tag exists.
 
-To reproduce on Linux with Python 3.12 and GNU time, set `REFERENCE` to a
-clean checkout of the reference revision and run from the project root.
+CI builds the selected release and then the candidate on the same runner,
+using the same wrapper and a fresh target directory for each. All four
+metrics use the release build as their baseline. If only build time reaches
+the failure threshold, CI retries the candidate once in a fresh directory.
+The job summary and `build-budget-metrics` artifact identify the release tag.
+
+To reproduce on Linux with Python 3.12 and GNU time, set `TAG` to the release
+tag and `REFERENCE` to its clean checkout, then run from the project root.
 
 ```sh
-python3 scripts/benchmark_build.py --history target/build-history \
-  --reference "$REFERENCE" --output target/build-budget
+python3 scripts/benchmark_build.py --reference "$REFERENCE" \
+  --reference-tag "$TAG" --output target/build-budget
 ```
 
 ## Artifact size gate

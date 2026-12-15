@@ -16,8 +16,6 @@ class BuildBudgetTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.output = self.root / "output"
-        self.history = self.root / "history"
-        self.history.mkdir()
         self.baseline = dict.fromkeys(bench.LIMITS, 100)
         self.context = {"rustc": "pinned"}
 
@@ -35,41 +33,28 @@ class BuildBudgetTests(unittest.TestCase):
             patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.root / "summary")),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            status = bench.benchmark(self.history, self.root, self.output)
+            checkout = self.root / "reference"
+            status = bench.benchmark(checkout, self.output, "v1.2.3")
+        for call in measure.call_args_list:
+            self.assertEqual(call.args[0], checkout if call.args[2] == "reference" else bench.ROOT)
         return status, [call.args[2] for call in measure.call_args_list]
 
-    def test_latest_five_compatible_samples_and_median(self):
-        for i, size in enumerate([20, 20, 20, 80, 90, 100, 110, 150, 500]):
-            data = {
-                "context": self.context if i != 8 else {"rustc": "old"},
-                "metrics": dict(self.baseline, static_bytes=size),
-            }
-            (self.history / f"{i}.json").write_text(json.dumps(data))
-        self.assertEqual(self.run_budget(self.baseline), (0, ["candidate"]))
-        self.assertIn("static_bytes | 100 | 100", (self.root / "summary").read_text())
-
-    @patch.dict(os.environ, GITHUB_SHA="current")
-    def test_tag_with_only_its_own_main_build_uses_local_reference(self):
-        data = {"context": self.context, "sha": "current", "metrics": self.baseline}
-        (self.history / "main.json").write_text(json.dumps(data))
-        reference = dict(self.baseline, seconds=155)
-        candidate = dict(self.baseline, seconds=153)
+    def test_compare_all_metrics_against_release_built_on_same_runner(self):
+        reference = dict(self.baseline, seconds=410, static_bytes=200, shared_bytes=120, peak_rss_kib=300)
+        candidate = dict(reference, seconds=414, static_bytes=210)
         self.assertEqual(self.run_budget(reference, candidate), (0, ["reference", "candidate"]))
-        self.assertIn("seconds | 155 | 153", (self.root / "summary").read_text())
+        report = (self.root / "summary").read_text()
+        self.assertIn("v1.2.3", report)
+        for key in bench.LIMITS:
+            self.assertIn(f"{key} | {reference[key]} | {candidate[key]}", report)
+        sample = json.loads((self.output / "metrics.json").read_text())
+        self.assertEqual(sample["metrics"], candidate)
+        self.assertEqual(sample["reference"], {"tag": "v1.2.3", "metrics": reference})
 
-    @patch.dict(os.environ, GITHUB_SHA="current")
-    def test_same_commit_cannot_raise_the_budget_for_a_tag(self):
-        slow = dict(self.baseline, seconds=150)
-        for sha, metrics in [("prior", self.baseline), ("current", slow)]:
-            data = {"context": self.context, "sha": sha, "metrics": metrics}
-            (self.history / f"{sha}.json").write_text(json.dumps(data))
-        self.assertEqual(self.run_budget(slow, slow), (1, ["candidate", "retry"]))
-        self.assertFalse((self.output / "metrics.json").exists())
-
-    def test_cold_start_fails_on_size_or_memory_regressions(self):
+    def test_size_or_memory_regressions_fail_without_retry(self):
         for key in ("static_bytes", "shared_bytes", "peak_rss_kib"):
             with self.subTest(key=key):
-                current = {**self.baseline, key: 140}
+                current = {**self.baseline, key: 140, "seconds": 160}
                 self.assertEqual(self.run_budget(self.baseline, current), (1, ["reference", "candidate"]))
                 self.assertFalse((self.output / "metrics.json").exists())
 
