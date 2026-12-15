@@ -16,6 +16,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `Expression`. Mutable access detaches the node. Constructors still accept
   an owned `Expression`.
   ([#614](https://github.com/tobilg/polyglot/issues/614))
+- `analyze_query` now builds one lineage index for all branches of `UNION`,
+  `INTERSECT`, and `EXCEPT`. This reduces memory allocations on long chains
+  by avoiding repeated copies of each branch's nested scopes.
+  ([#615](https://github.com/tobilg/polyglot/issues/615))
 
 ### Fixed
 
