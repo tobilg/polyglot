@@ -5,4 +5,4 @@ edition = "2021"
 publish = false
 
 [dependencies]
-polyglot-sql = { version = "0.14.7", path = "../../crates/polyglot-sql" }
+polyglot-sql = { version = "0.14.8", path = "../../crates/polyglot-sql" }

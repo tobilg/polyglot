@@ -339,7 +339,7 @@ fn qualify_query_inner(
         select.from = from;
         select.joins = joins;
         let mut resolver = Resolver::new(&scope, schema, infer_schema).with_outer_scopes(outer);
-        let column_tables = expand_using(select, &scope, &mut resolver)?;
+        let output = expand_using(select, &mut resolver)?;
         if options.expand_alias_refs {
             expand_alias_refs(select, &mut resolver, dialect)?;
         }
@@ -351,7 +351,7 @@ fn qualify_query_inner(
             options.allow_partial_qualification,
         )?;
         if options.expand_stars {
-            expand_stars(select, &scope, &mut resolver, &column_tables)?;
+            expand_stars(select, &mut resolver, &output)?;
         }
         qualify_outputs_select(select)?;
         expand_group_by(select, dialect)?;
@@ -463,28 +463,6 @@ fn pivot_source_name(source: &Expression, explicit_alias: Option<&str>) -> Strin
     }
 }
 
-/// Get ordered source names from a SELECT's FROM + JOIN clauses.
-/// FROM tables come first, then JOIN tables in declaration order.
-fn get_ordered_source_names(select: &Select) -> Vec<String> {
-    let mut ordered = Vec::new();
-    if let Some(from) = &select.from {
-        for expr in &from.expressions {
-            if let Some(name) = get_source_name(expr) {
-                ordered.push(name);
-            }
-        }
-    }
-    for join in &select.joins {
-        if is_semi_or_anti_join_kind(join.kind) {
-            continue;
-        }
-        if let Some(name) = get_source_name(&join.this) {
-            ordered.push(name);
-        }
-    }
-    ordered
-}
-
 fn is_semi_or_anti_join_kind(kind: JoinKind) -> bool {
     matches!(
         kind,
@@ -526,224 +504,204 @@ impl UsingColumn {
     }
 }
 
-/// Expand JOIN USING clauses into ON conditions and track which columns
-/// supply the merged key for subsequent predicates and projections.
-///
-/// Retain all participants separately for duplicate suppression in SELECT *.
-fn expand_using(
-    select: &mut Select,
-    _scope: &Scope,
-    resolver: &mut Resolver,
-) -> QualifyColumnsResult<HashMap<String, UsingColumn>> {
-    // columns: normalized column name → first source that owns it
-    // (first-seen-wins)
-    let mut columns: HashMap<String, String> = HashMap::new();
-    // Preserve the first-seen column order for deterministic NATURAL JOIN
-    // expansion. HashMap iteration order must not affect the generated USING list.
-    let mut column_order: Vec<String> = Vec::new();
+/// A join group exposes its members in declaration order. Independent groups
+/// can each have a merged key of the same name, e.g. (a JOIN b USING (k))
+/// JOIN (c JOIN d USING (k)) ON a.k = c.k.
+#[derive(Default)]
+struct JoinOutput {
+    sources: Vec<String>,
+    merged: HashMap<String, Vec<UsingColumn>>,
+}
 
-    // column_tables: normalized column name → ordered list of tables that
-    // participate in USING
-    let mut column_tables: HashMap<String, UsingColumn> = HashMap::new();
-
-    // Get non-join source names from FROM clause
-    let join_names: HashSet<String> = select
-        .joins
-        .iter()
-        .filter_map(|j| get_source_name(&j.this))
-        .collect();
-
-    let all_ordered = get_ordered_source_names(select);
-    let mut ordered: Vec<String> = all_ordered
-        .iter()
-        .filter(|name| !join_names.contains(name.as_str()))
-        .cloned()
-        .collect();
-    let mut accumulated_schema_known = true;
-
-    if join_names.is_empty() {
-        return Ok(column_tables);
+impl JoinOutput {
+    fn relation(expr: &mut Expression, resolver: &mut Resolver) -> QualifyColumnsResult<Self> {
+        match expr {
+            Expression::Paren(paren) => Self::relation(&mut paren.this, resolver),
+            Expression::JoinedTable(group) if group.alias.is_none() => {
+                let mut output = Self::relation(&mut group.left, resolver)?;
+                output.join(&mut group.joins, resolver)?;
+                Ok(output)
+            }
+            _ => {
+                let name = match expr {
+                    Expression::JoinedTable(group) => group.alias.as_ref().map(|a| a.name.clone()),
+                    Expression::Alias(alias)
+                        if matches!(
+                            crate::scope::scope_query(&alias.this),
+                            Expression::JoinedTable(_)
+                        ) =>
+                    {
+                        Some(alias.alias.name.clone())
+                    }
+                    _ => get_source_name(expr),
+                };
+                Ok(Self {
+                    sources: name.into_iter().collect(),
+                    ..Default::default()
+                })
+            }
+        }
     }
 
-    // Helper closure to update columns map from a source
-    fn update_source_columns(
-        source_name: &str,
-        columns: &mut HashMap<String, String>,
-        column_order: &mut Vec<String>,
+    fn append(&mut self, other: Self) {
+        self.sources.extend(other.sources);
+        for (key, groups) in other.merged {
+            self.merged.entry(key).or_default().extend(groups);
+        }
+    }
+
+    // NATURAL needs complete schemas on both sides, in left-to-right order.
+    fn known_columns(&self, resolver: &mut Resolver) -> Option<Vec<String>> {
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        for table in &self.sources {
+            let columns = resolver.get_source_columns(table).ok()?;
+            if columns.is_empty() {
+                return None;
+            }
+            for column in columns {
+                if column == "*" || column.is_empty() {
+                    return None;
+                }
+                if seen.insert(normalize_column_name(&column, resolver.dialect)) {
+                    names.push(column);
+                }
+            }
+        }
+        Some(names)
+    }
+
+    fn take_key(
+        &mut self,
+        key: &str,
         resolver: &mut Resolver,
-    ) -> bool {
-        let Ok(source_cols) = resolver.get_source_columns(source_name) else {
-            return false;
-        };
-        let schema_known = !source_cols.is_empty()
-            && !source_cols
-                .iter()
-                .any(|column| column == "*" || column.is_empty());
-        for col_name in source_cols {
-            let normalized = normalize_column_name(&col_name, resolver.dialect);
-            if let std::collections::hash_map::Entry::Vacant(entry) = columns.entry(normalized) {
-                entry.insert(source_name.to_string());
-                column_order.push(col_name);
+    ) -> QualifyColumnsResult<UsingColumn> {
+        if let Some(mut groups) = self.merged.remove(key) {
+            if groups.len() != 1 {
+                return Err(QualifyColumnsError::AmbiguousColumn(key.to_string()));
             }
+            return Ok(groups.pop().unwrap());
         }
-        schema_known
-    }
-
-    // Pre-populate columns from FROM (base) sources
-    for source_name in &ordered {
-        accumulated_schema_known &=
-            update_source_columns(source_name, &mut columns, &mut column_order, resolver);
-    }
-
-    for i in 0..select.joins.len() {
-        // Get source_table (most recently seen non-join table)
-        let source_table = ordered.last().cloned().unwrap_or_default();
-        if !source_table.is_empty() {
-            accumulated_schema_known &=
-                update_source_columns(&source_table, &mut columns, &mut column_order, resolver);
-        }
-
-        // Get join_table name and append to ordered
-        let join_table = get_source_name(&select.joins[i].this).unwrap_or_default();
-        ordered.push(join_table.clone());
-
-        let join_columns: Vec<String> =
-            resolver.get_source_columns(&join_table).unwrap_or_default();
-        let star = normalize_column_name("*", resolver.dialect);
-        let right_schema_known = !join_columns.is_empty()
-            && !join_columns
+        // Prefer a known owner. With an incomplete schema retain the existing
+        // fallback to the most recent source on this side of the join.
+        let table = match self.sources.as_slice() {
+            [] => {
+                return Err(QualifyColumnsError::ColumnNotResolved {
+                    column: key.to_string(),
+                    for_table: String::new(),
+                })
+            }
+            [only] => only,
+            [.., last] => self
+                .sources
                 .iter()
-                .any(|column| normalize_column_name(column, resolver.dialect) == star);
-
-        // NATURAL JOIN is an implicit USING join over every column common to
-        // the accumulated left side and the current right side. Only expand
-        // when both schemas are known; otherwise preserve NATURAL rather than
-        // guessing join keys.
-        let join_kind = select.joins[i].kind;
-        if select.joins[i].using.is_empty()
-            && matches!(
-                join_kind,
-                JoinKind::Natural
-                    | JoinKind::NaturalLeft
-                    | JoinKind::NaturalRight
-                    | JoinKind::NaturalFull
-            )
-        {
-            let left_schema_known =
-                accumulated_schema_known && !columns.is_empty() && !columns.contains_key(&star);
-
-            if left_schema_known && right_schema_known {
-                let right_columns: HashSet<String> = join_columns
-                    .iter()
-                    .map(|column| normalize_column_name(column, resolver.dialect))
-                    .collect();
-                let implicit_using: Vec<Identifier> = column_order
-                    .iter()
-                    .filter(|column| {
-                        right_columns.contains(&normalize_column_name(column, resolver.dialect))
+                .find(|table| {
+                    resolver.get_source_columns(table).is_ok_and(|columns| {
+                        columns
+                            .iter()
+                            .any(|name| normalize_column_name(name, resolver.dialect) == key)
                     })
-                    .map(|column| Identifier::new(column))
-                    .collect();
-
-                if !implicit_using.is_empty() {
-                    select.joins[i].using = implicit_using;
-                    select.joins[i].kind = match join_kind {
-                        JoinKind::Natural => JoinKind::Inner,
-                        JoinKind::NaturalLeft => JoinKind::Left,
-                        JoinKind::NaturalRight => JoinKind::Right,
-                        JoinKind::NaturalFull => JoinKind::Full,
-                        _ => unreachable!("checked NATURAL join kind above"),
-                    };
-                }
-            }
-        }
-
-        // Preserve NATURAL joins with unknown schemas or no common columns,
-        // and skip ordinary joins without a USING clause.
-        if select.joins[i].using.is_empty() {
-            accumulated_schema_known &= right_schema_known;
-            continue;
-        }
-
-        let using_identifiers: Vec<String> = select.joins[i]
-            .using
-            .iter()
-            .map(|id| id.name.clone())
-            .collect();
-
-        let is_semi_or_anti = matches!(
-            select.joins[i].kind,
-            crate::expressions::JoinKind::Semi
-                | crate::expressions::JoinKind::Anti
-                | crate::expressions::JoinKind::LeftSemi
-                | crate::expressions::JoinKind::LeftAnti
-                | crate::expressions::JoinKind::RightSemi
-                | crate::expressions::JoinKind::RightAnti
-        );
-
-        let mut conditions: Vec<Expression> = Vec::new();
-
-        for identifier in &using_identifiers {
-            let normalized_identifier = normalize_column_name(identifier, resolver.dialect);
-            let table = columns
-                .get(&normalized_identifier)
-                .cloned()
-                .unwrap_or_else(|| source_table.clone());
-
-            // Build LHS of the equality
-            let lhs = match column_tables.get(&normalized_identifier) {
-                Some(merged) if !merged.has_full_join && using_identifiers.len() == 1 => {
-                    Expression::qualified_column(
-                        merged.value_sources[0].as_str(),
-                        identifier.as_str(),
-                    )
-                }
-                Some(merged) => merged.value(identifier),
-                None => Expression::qualified_column(table.as_str(), identifier.as_str()),
-            };
-
-            // Build RHS: qualified column from join table
-            let rhs = Expression::qualified_column(join_table.as_str(), identifier.as_str());
-
-            conditions.push(Expression::Eq(Box::new(BinaryOp::new(lhs, rhs))));
-
-            // Track tables for COALESCE rewriting (skip for semi/anti joins)
-            if !is_semi_or_anti {
-                let merged = column_tables
-                    .entry(normalized_identifier)
-                    .or_insert_with(|| UsingColumn {
-                        participants: vec![table.clone()],
-                        value_sources: vec![table],
-                        has_full_join: false,
-                    });
-                merged.participants.push(join_table.clone());
-                match select.joins[i].kind {
-                    JoinKind::Left => {}
-                    JoinKind::Right => {
-                        merged.value_sources = vec![join_table.clone()];
-                        merged.has_full_join = false;
-                    }
-                    JoinKind::Full | JoinKind::Outer => {
-                        merged.value_sources.push(join_table.clone());
-                        merged.has_full_join = true;
-                    }
-                    _ => merged.value_sources.push(join_table.clone()),
-                }
-            }
-        }
-
-        // Combine conditions with AND (left fold)
-        let on_condition = conditions
-            .into_iter()
-            .reduce(|acc, cond| Expression::And(Box::new(BinaryOp::new(acc, cond))))
-            .expect("at least one USING column");
-
-        // Set ON condition and clear USING
-        select.joins[i].on = Some(on_condition);
-        select.joins[i].using = vec![];
-        accumulated_schema_known &= right_schema_known;
+                })
+                .unwrap_or(last),
+        };
+        Ok(UsingColumn {
+            participants: vec![table.clone()],
+            value_sources: vec![table.clone()],
+            has_full_join: false,
+        })
     }
 
+    fn join(&mut self, joins: &mut [Join], resolver: &mut Resolver) -> QualifyColumnsResult<()> {
+        for join in joins {
+            let mut right = Self::relation(&mut join.this, resolver)?;
+            let semi = is_semi_or_anti_join_kind(join.kind);
+            let explicit_kind = match join.kind {
+                JoinKind::Natural => Some(JoinKind::Inner),
+                JoinKind::NaturalLeft => Some(JoinKind::Left),
+                JoinKind::NaturalRight => Some(JoinKind::Right),
+                JoinKind::NaturalFull => Some(JoinKind::Full),
+                _ => None,
+            };
+            if let Some(kind) = explicit_kind {
+                if let (Some(left_names), Some(right_names)) =
+                    (self.known_columns(resolver), right.known_columns(resolver))
+                {
+                    let keys: HashSet<_> = right_names
+                        .iter()
+                        .map(|name| normalize_column_name(name, resolver.dialect))
+                        .collect();
+                    join.using = left_names
+                        .into_iter()
+                        .filter(|name| {
+                            keys.contains(&normalize_column_name(name, resolver.dialect))
+                        })
+                        .map(Identifier::new)
+                        .collect();
+                    if !join.using.is_empty() {
+                        join.kind = kind;
+                    }
+                }
+            }
+
+            let mut conditions = Vec::new();
+            for id in &join.using {
+                let key = normalize_column_name(&id.name, resolver.dialect);
+                let mut left_key = self.take_key(&key, resolver)?;
+                let right_key = right.take_key(&key, resolver)?;
+                let lhs = if !left_key.has_full_join && join.using.len() == 1 {
+                    Expression::qualified_column(&left_key.value_sources[0], &id.name)
+                } else {
+                    left_key.value(&id.name)
+                };
+                conditions.push(Expression::Eq(Box::new(BinaryOp::new(
+                    lhs,
+                    right_key.value(&id.name),
+                ))));
+
+                if !semi {
+                    left_key.participants.extend(right_key.participants);
+                    match join.kind {
+                        JoinKind::Left => {}
+                        JoinKind::Right => {
+                            left_key.value_sources = right_key.value_sources;
+                            left_key.has_full_join = right_key.has_full_join;
+                        }
+                        _ => {
+                            left_key.value_sources.extend(right_key.value_sources);
+                            left_key.has_full_join |= right_key.has_full_join
+                                || matches!(join.kind, JoinKind::Full | JoinKind::Outer);
+                        }
+                    }
+                }
+                if left_key.participants.len() > 1 {
+                    self.merged.insert(key, vec![left_key]);
+                }
+            }
+            if let Some(on) = conditions
+                .into_iter()
+                .reduce(|a, b| Expression::And(Box::new(BinaryOp::new(a, b))))
+            {
+                join.on = Some(on);
+                join.using.clear();
+            }
+            if !semi {
+                self.append(right);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn expand_using(select: &mut Select, resolver: &mut Resolver) -> QualifyColumnsResult<JoinOutput> {
+    let mut output = JoinOutput::default();
+    if let Some(from) = &mut select.from {
+        for relation in &mut from.expressions {
+            output.append(JoinOutput::relation(relation, resolver)?);
+        }
+    }
+    output.join(&mut select.joins, resolver)?;
+
+    let column_tables = &output.merged;
     // Rewrite unqualified USING references to the merged value.
     if !column_tables.is_empty() {
         // Rewrite select.expressions (projections)
@@ -752,7 +710,7 @@ fn expand_using(
             match expr {
                 Expression::Column(col) if col.table.is_none() => {
                     let normalized = normalize_column_name(&col.name.name, resolver.dialect);
-                    let Some(tables) = column_tables.get(&normalized) else {
+                    let Some([tables]) = column_tables.get(&normalized).map(Vec::as_slice) else {
                         new_expressions.push(expr.clone());
                         continue;
                     };
@@ -773,7 +731,7 @@ fn expand_using(
                     let mut rewritten = expr.clone();
                     rewrite_using_columns_in_expression(
                         &mut rewritten,
-                        &column_tables,
+                        column_tables,
                         resolver.dialect,
                     );
                     new_expressions.push(rewritten);
@@ -786,7 +744,7 @@ fn expand_using(
         if let Some(where_clause) = &mut select.where_clause {
             rewrite_using_columns_in_expression(
                 &mut where_clause.this,
-                &column_tables,
+                column_tables,
                 resolver.dialect,
             );
         }
@@ -794,22 +752,18 @@ fn expand_using(
         // Rewrite GROUP BY
         if let Some(group_by) = &mut select.group_by {
             for expr in &mut group_by.expressions {
-                rewrite_using_columns_in_expression(expr, &column_tables, resolver.dialect);
+                rewrite_using_columns_in_expression(expr, column_tables, resolver.dialect);
             }
         }
 
         // Rewrite HAVING
         if let Some(having) = &mut select.having {
-            rewrite_using_columns_in_expression(&mut having.this, &column_tables, resolver.dialect);
+            rewrite_using_columns_in_expression(&mut having.this, column_tables, resolver.dialect);
         }
 
         // Rewrite QUALIFY
         if let Some(qualify) = &mut select.qualify {
-            rewrite_using_columns_in_expression(
-                &mut qualify.this,
-                &column_tables,
-                resolver.dialect,
-            );
+            rewrite_using_columns_in_expression(&mut qualify.this, column_tables, resolver.dialect);
         }
 
         // Rewrite ORDER BY
@@ -817,26 +771,26 @@ fn expand_using(
             for ordered in &mut order_by.expressions {
                 rewrite_using_columns_in_expression(
                     &mut ordered.this,
-                    &column_tables,
+                    column_tables,
                     resolver.dialect,
                 );
             }
         }
     }
 
-    Ok(column_tables)
+    Ok(output)
 }
 
 /// Recursively replace unqualified USING references with the merged value.
 fn rewrite_using_columns_in_expression(
     expr: &mut Expression,
-    column_tables: &HashMap<String, UsingColumn>,
+    column_tables: &HashMap<String, Vec<UsingColumn>>,
     dialect: Option<DialectType>,
 ) {
     let transformed: crate::Result<_> = transform_in_scope(expr.clone(), |node| match node {
         Expression::Column(col) if col.table.is_none() => {
             let normalized = normalize_column_name(&col.name.name, dialect);
-            if let Some(tables) = column_tables.get(&normalized) {
+            if let Some([tables]) = column_tables.get(&normalized).map(Vec::as_slice) {
                 Ok(tables.value(&col.name.name))
             } else {
                 Ok(Expression::Column(col))
@@ -1055,15 +1009,14 @@ fn expand_group_by(select: &mut Select, _dialect: Option<DialectType>) -> Qualif
 /// deduplicated across sources.
 fn expand_stars(
     select: &mut Select,
-    _scope: &Scope,
     resolver: &mut Resolver,
-    column_tables: &HashMap<String, UsingColumn>,
+    output: &JoinOutput,
 ) -> QualifyColumnsResult<()> {
     let mut new_selections: Vec<Expression> = Vec::new();
     let mut has_star = false;
 
     // Use ordered source names (not unordered HashMap keys)
-    let ordered_sources = get_ordered_source_names(select);
+    let ordered_sources = &output.sources;
 
     for expr in &select.expressions {
         match expr {
@@ -1090,24 +1043,23 @@ fn expand_stars(
                         }
                     }
                 } else {
-                    let mut coalesced_columns = HashSet::new();
-                    for source_name in &ordered_sources {
+                    for source_name in ordered_sources {
                         if let Ok(columns) = resolver.get_source_columns(source_name) {
                             if columns.contains(&"*".to_string()) || columns.is_empty() {
                                 return Ok(());
                             }
                             for col_name in &columns {
                                 let normalized = normalize_column_name(col_name, resolver.dialect);
-                                if star.excludes(col_name, resolver.dialect)
-                                    || coalesced_columns.contains(&normalized)
-                                {
-                                    // Excluded, or already emitted as COALESCE
+                                if star.excludes(col_name, resolver.dialect) {
                                     continue;
                                 }
-                                if let Some(tables) = column_tables.get(&normalized) {
-                                    if tables.participants.contains(source_name) {
-                                        // Emit COALESCE and mark as coalesced
-                                        coalesced_columns.insert(normalized);
+                                if let Some(tables) =
+                                    output.merged.get(&normalized).and_then(|groups| {
+                                        groups.iter().find(|g| g.participants.contains(source_name))
+                                    })
+                                {
+                                    // Emit each merged key at its first participant only.
+                                    if tables.participants.first() == Some(source_name) {
                                         let coalesce = tables.value(col_name);
                                         if let Some(expanded) =
                                             star.expand_column(col_name, coalesce, resolver.dialect)
@@ -1120,8 +1072,8 @@ fn expand_stars(
                                                 ))),
                                             });
                                         }
-                                        continue;
                                     }
+                                    continue;
                                 }
                                 new_selections.extend(star.expand_column(
                                     col_name,
@@ -3493,6 +3445,28 @@ mod tests {
     // ======================================================================
     // USING expansion tests
     // ======================================================================
+
+    #[test]
+    fn using_on_a_join_group_uses_its_preserved_key() {
+        let mut schema = MappingSchema::new();
+        for table in ["x", "y", "z"] {
+            schema
+                .add_table(
+                    table,
+                    &[("k".to_string(), DataType::BigInt { length: None })],
+                    None,
+                )
+                .unwrap();
+        }
+        let options = QualifyColumnsOptions::new().with_dialect(DialectType::DuckDB);
+        let expr = parse("SELECT * FROM x LEFT JOIN (y RIGHT JOIN z USING (k)) USING (k)");
+        let sql = gen(&qualify_columns(expr, &schema, &options).unwrap());
+        assert!(
+            sql.contains("LEFT JOIN (y RIGHT JOIN z ON y.k = z.k) ON x.k = z.k"),
+            "{sql}"
+        );
+        assert!(sql.starts_with("SELECT x.k AS k FROM"), "{sql}");
+    }
 
     #[test]
     fn test_expand_using_simple() {

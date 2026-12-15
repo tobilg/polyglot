@@ -2427,218 +2427,80 @@ pub fn eliminate_full_outer_join(expr: Expression) -> Result<Expression> {
 /// are invalid in those dialects. This transformation moves all CTEs to the top level.
 ///
 /// Reference: `transforms.py:664-700`
-pub fn move_ctes_to_top_level(expr: Expression) -> Result<Expression> {
-    match expr {
-        Expression::Select(mut select) => {
-            // Phase 1: Collect CTEs from nested subqueries (not inside CTE definitions)
-            let mut collected_ctes: Vec<crate::expressions::Cte> = Vec::new();
-            let mut has_recursive = false;
-
-            collect_nested_ctes(
-                &Expression::Select(select.clone()),
-                &mut collected_ctes,
-                &mut has_recursive,
-                true,
-            );
-
-            // Phase 2: Flatten CTEs nested inside top-level CTE definitions
-            // This handles: WITH c AS (WITH b AS (...) SELECT ...) -> WITH b AS (...), c AS (SELECT ...)
-            let mut cte_body_collected: Vec<(String, Vec<crate::expressions::Cte>)> = Vec::new();
-            if let Some(ref with) = select.with {
-                for cte in &with.ctes {
-                    let mut body_ctes: Vec<crate::expressions::Cte> = Vec::new();
-                    collect_ctes_from_cte_body(&cte.this, &mut body_ctes, &mut has_recursive);
-                    if !body_ctes.is_empty() {
-                        cte_body_collected.push((cte.alias.name.clone(), body_ctes));
-                    }
-                }
-            }
-
-            let has_subquery_ctes = !collected_ctes.is_empty();
-            let has_body_ctes = !cte_body_collected.is_empty();
-
-            if has_subquery_ctes || has_body_ctes {
-                // Strip WITH clauses from inner subqueries
-                strip_nested_with_clauses(&mut select, true);
-
-                // Strip WITH clauses from CTE body definitions
-                if has_body_ctes {
-                    if let Some(ref mut with) = select.with {
-                        for cte in with.ctes.iter_mut() {
-                            strip_with_from_cte_body(&mut cte.this);
-                        }
-                    }
-                }
-
-                let top_with = select.with.get_or_insert_with(|| crate::expressions::With {
-                    ctes: Vec::new(),
-                    recursive: false,
-                    leading_comments: vec![],
-                    search: None,
-                });
-
-                if has_recursive {
-                    top_with.recursive = true;
-                }
-
-                // Insert body CTEs before their parent CTE (Python sqlglot behavior)
-                if has_body_ctes {
-                    let mut new_ctes: Vec<crate::expressions::Cte> = Vec::new();
-                    for mut cte in top_with.ctes.drain(..) {
-                        // Check if this CTE has nested CTEs to insert before it
-                        if let Some(pos) = cte_body_collected
-                            .iter()
-                            .position(|(name, _)| *name == cte.alias.name)
-                        {
-                            let (_, mut nested) = cte_body_collected.remove(pos);
-                            // Strip WITH from each nested CTE's body too
-                            for nested_cte in nested.iter_mut() {
-                                strip_with_from_cte_body(&mut nested_cte.this);
-                            }
-                            new_ctes.extend(nested);
-                        }
-                        // Also strip WITH from the parent CTE's body
-                        strip_with_from_cte_body(&mut cte.this);
-                        new_ctes.push(cte);
-                    }
-                    top_with.ctes = new_ctes;
-                }
-
-                // Append collected subquery CTEs after existing ones
-                top_with.ctes.extend(collected_ctes);
-            }
-
-            Ok(Expression::Select(select))
+pub fn move_ctes_to_top_level(mut expr: Expression) -> Result<Expression> {
+    if let Expression::Select(select) = &mut expr {
+        let mut top = select.with.take();
+        collect_subquery_ctes(select, &mut top);
+        if let Some(with) = &mut top {
+            flatten_cte_bodies(with);
         }
-        other => Ok(other),
+        select.with = top;
+    }
+    Ok(expr)
+}
+
+/// Move subquery CTEs after existing definitions, in query traversal order.
+fn collect_subquery_ctes(select: &mut Select, top: &mut Option<With>) {
+    if let Some(from) = &mut select.from {
+        for expr in &mut from.expressions {
+            collect_nested_ctes(expr, top);
+        }
+    }
+    for join in &mut select.joins {
+        collect_nested_ctes(&mut join.this, top);
+    }
+    for expr in &mut select.expressions {
+        collect_nested_ctes(expr, top);
+    }
+    if let Some(where_clause) = &mut select.where_clause {
+        collect_nested_ctes(&mut where_clause.this, top);
     }
 }
 
-/// Recursively collect CTEs from within CTE body expressions (for deep nesting)
-fn collect_ctes_from_cte_body(
-    expr: &Expression,
-    collected: &mut Vec<crate::expressions::Cte>,
-    has_recursive: &mut bool,
-) {
-    if let Expression::Select(select) = expr {
-        if let Some(ref with) = select.with {
-            if with.recursive {
-                *has_recursive = true;
-            }
-            for cte in &with.ctes {
-                // Recursively collect from this CTE's body first (depth-first)
-                collect_ctes_from_cte_body(&cte.this, collected, has_recursive);
-                // Then add this CTE itself
-                collected.push(cte.clone());
-            }
-        }
-    }
-}
-
-/// Strip WITH clauses from CTE body expressions
-fn strip_with_from_cte_body(expr: &mut Expression) {
-    if let Expression::Select(ref mut select) = expr {
-        select.with = None;
-    }
-}
-
-/// Strip WITH clauses from nested subqueries (after hoisting to top level)
-fn strip_nested_with_clauses(select: &mut Select, _is_top_level: bool) {
-    // Strip WITH from FROM subqueries
-    if let Some(ref mut from) = select.from {
-        for expr in from.expressions.iter_mut() {
-            strip_with_from_expr(expr);
-        }
-    }
-    // Strip from JOINs
-    for join in select.joins.iter_mut() {
-        strip_with_from_expr(&mut join.this);
-    }
-    // Strip from select expressions
-    for expr in select.expressions.iter_mut() {
-        strip_with_from_expr(expr);
-    }
-    // Strip from WHERE
-    if let Some(ref mut w) = select.where_clause {
-        strip_with_from_expr(&mut w.this);
-    }
-}
-
-fn strip_with_from_expr(expr: &mut Expression) {
-    match expr {
-        Expression::Subquery(ref mut subquery) => {
-            strip_with_from_inner_query(&mut subquery.this);
-        }
-        Expression::Alias(ref mut alias) => {
-            strip_with_from_expr(&mut alias.this);
-        }
-        Expression::Select(ref mut select) => {
-            // Strip WITH from this SELECT (it's nested)
-            select.with = None;
-            // Recurse into its subqueries
-            strip_nested_with_clauses(select, false);
-        }
-        _ => {}
-    }
-}
-
-fn strip_with_from_inner_query(expr: &mut Expression) {
-    if let Expression::Select(ref mut select) = expr {
-        select.with = None;
-        strip_nested_with_clauses(select, false);
-    }
-}
-
-/// Helper to recursively collect CTEs from nested subqueries
-fn collect_nested_ctes(
-    expr: &Expression,
-    collected: &mut Vec<crate::expressions::Cte>,
-    has_recursive: &mut bool,
-    is_top_level: bool,
-) {
+fn collect_nested_ctes(expr: &mut Expression, top: &mut Option<With>) {
     match expr {
         Expression::Select(select) => {
-            // If this is not the top level and has a WITH clause, collect its CTEs
-            if !is_top_level {
-                if let Some(ref with) = select.with {
-                    if with.recursive {
-                        *has_recursive = true;
-                    }
-                    collected.extend(with.ctes.clone());
-                }
+            if let Some(nested) = select.with.take() {
+                let with = top.get_or_insert_with(|| With {
+                    ctes: Vec::new(),
+                    recursive: false,
+                    leading_comments: Vec::new(),
+                    search: None,
+                });
+                with.recursive |= nested.recursive;
+                with.ctes.extend(nested.ctes);
             }
-
-            // Recurse into FROM clause
-            if let Some(ref from) = select.from {
-                for expr in &from.expressions {
-                    collect_nested_ctes(expr, collected, has_recursive, false);
-                }
-            }
-
-            // Recurse into JOINs
-            for join in &select.joins {
-                collect_nested_ctes(&join.this, collected, has_recursive, false);
-            }
-
-            // Recurse into select expressions (for subqueries in SELECT)
-            for sel_expr in &select.expressions {
-                collect_nested_ctes(sel_expr, collected, has_recursive, false);
-            }
-
-            // Recurse into WHERE
-            if let Some(ref where_clause) = select.where_clause {
-                collect_nested_ctes(&where_clause.this, collected, has_recursive, false);
-            }
+            collect_subquery_ctes(select, top);
         }
-        Expression::Subquery(subquery) => {
-            // Process the inner query
-            collect_nested_ctes(&subquery.this, collected, has_recursive, false);
-        }
-        Expression::Alias(alias) => {
-            collect_nested_ctes(&alias.this, collected, has_recursive, false);
-        }
-        // Add more expression types as needed
+        Expression::Subquery(subquery) => collect_nested_ctes(&mut subquery.this, top),
+        Expression::Alias(alias) => collect_nested_ctes(&mut alias.this, top),
         _ => {}
+    }
+}
+
+/// Emit each CTE's dependencies before the CTE itself without cloning its subtree.
+fn flatten_cte_bodies(with: &mut With) {
+    if !with
+        .ctes
+        .iter()
+        .any(|cte| matches!(&cte.this, Expression::Select(body) if body.with.is_some()))
+    {
+        return;
+    }
+
+    let mut pending = std::mem::take(&mut with.ctes);
+    pending.reverse();
+    while let Some(mut cte) = pending.pop() {
+        if let Expression::Select(body) = &mut cte.this {
+            if let Some(nested) = body.with.take() {
+                with.recursive |= nested.recursive;
+                // Revisit the stripped parent after its children, in declaration order.
+                pending.push(cte);
+                pending.extend(nested.ctes.into_iter().rev());
+                continue;
+            }
+        }
+        with.ctes.push(cte);
     }
 }
 

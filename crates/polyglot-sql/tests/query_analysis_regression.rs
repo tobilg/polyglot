@@ -834,14 +834,70 @@ fn ctes_that_read_the_previous_cte_twice_stay_linear() {
 }
 
 #[test]
+fn wide_union_lineage_reaches_base_tables_past_64_operands() {
+    use polyglot_sql::{scope::SourceKind, ReferenceConfidence, ValidationSchema};
+
+    let schema: ValidationSchema = serde_json::from_value(serde_json::json!({"tables": [
+        {"schema": "s", "name": "t", "columns": [
+            {"name": "k", "type": "INT"}, {"name": "v", "type": "INT"}
+        ]}
+    ]}))
+    .unwrap();
+    for operands in [64, 65, 100] {
+        let sql = vec!["(SELECT k, v FROM s.t)"; operands].join(" UNION ALL ");
+        let analysis = analyze_query(
+            &sql,
+            AnalyzeQueryOptions {
+                dialect: DialectType::DuckDB,
+                schema: Some(schema.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(analysis.set_operations.len(), operands - 1);
+        let projections = std::iter::once(&analysis.projections).chain(
+            analysis
+                .set_operations
+                .iter()
+                .flat_map(|op| op.branches.iter().map(|branch| &branch.projections)),
+        );
+        for outputs in projections {
+            assert_eq!(outputs.len(), 2);
+            for (projection, column) in outputs.iter().zip(["k", "v"]) {
+                let [reference] = projection.upstream.as_slice() else {
+                    panic!("{operands} operands: {:?}", projection.upstream);
+                };
+                assert_eq!(reference.table.as_deref(), Some("s.t"), "{operands}");
+                assert_eq!(reference.column, column);
+                assert_eq!(reference.source_kind, SourceKind::Table);
+                assert_eq!(reference.confidence, ReferenceConfidence::Resolved);
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_union_lineage_includes_every_distinct_source() {
+    let sql = (0..70)
+        .map(|i| format!("SELECT k FROM t{i}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let expr = parse_one_statement(&sql, DialectType::DuckDB);
+    let node = lineage("k", &expr, Some(DialectType::DuckDB), false).unwrap();
+    assert_eq!(
+        get_source_tables(&node),
+        (0..70).map(|i| format!("t{i}")).collect()
+    );
+}
+
+#[test]
 fn a_union_of_many_filtered_ctes_stays_small() {
     use polyglot_sql::scope::SourceKind;
     use polyglot_sql::ColumnUseContext;
 
     // A UNION ALL of N CTEs is N nested scopes. A copy of the visible CTE
     // scopes and of the union operands at each level grew as N^3.
-    // 48 stays below MAX_LINEAGE_DEPTH.
-    const BRANCHES: usize = 48;
+    const BRANCHES: usize = 65;
     let mut ctes = vec!["src AS (SELECT a, b, c FROM t)".to_string()];
     for i in 0..BRANCHES {
         ctes.push(format!(

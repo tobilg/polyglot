@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.8] - 2026-12-15
+
+### Fixed
+
+- DuckDB query analysis expands `*` and `table.*` over unaliased parenthesized
+  joins. `USING` and `NATURAL` joins merge only the keys in their own group,
+  preserving same-named columns from other tables.
+  ([#603](https://github.com/tobilg/polyglot/pull/603))
+- DuckDB query analysis uses `col0`, `col1`, and subsequent default names for
+  `VALUES` columns without explicit aliases. Literal values no longer appear
+  as upstream table columns.
+  ([#603](https://github.com/tobilg/polyglot/pull/603))
+- Column lineage traces `UNION ALL` queries with more than 64 operands back
+  to their base tables. Query analysis also uses less memory when tracing
+  long chains of set operations.
+  ([#604](https://github.com/tobilg/polyglot/issues/604))
+- Transpiling deeply nested queries for Hive, Spark, Databricks, T-SQL, and
+  Fabric avoids stack overflows and excessive memory use when moving CTEs
+  to the top level.
+  ([#607](https://github.com/tobilg/polyglot/pull/607))
+
 ## [0.14.7] - 2026-12-14
 
 ### Fixed
@@ -2658,6 +2679,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.8]: https://github.com/tobilg/polyglot/compare/v0.14.7...v0.14.8
 [0.14.7]: https://github.com/tobilg/polyglot/compare/v0.14.6...v0.14.7
 [0.14.6]: https://github.com/tobilg/polyglot/compare/v0.14.5...v0.14.6
 [0.14.5]: https://github.com/tobilg/polyglot/compare/v0.14.4...v0.14.5

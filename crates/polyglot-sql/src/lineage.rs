@@ -1222,8 +1222,8 @@ pub fn collect_source_tables(node: &LineageNode, tables: &mut HashSet<String>) {
 // Core recursive lineage builder
 // ---------------------------------------------------------------------------
 
-/// Maximum recursion depth for lineage tracing to prevent stack overflow
-/// on circular or deeply nested CTE chains.
+/// Limit dependency depth (e.g. circular or deeply nested CTE references).
+/// Traversing the binary tree of a set operation does not follow a dependency.
 const MAX_LINEAGE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2010,18 +2010,22 @@ fn handle_set_operation(
             ColumnRef::Index(col_index)
         };
 
-        match to_node_inner(
-            branch_column,
-            context,
-            branch_scope_id,
-            dialect,
-            scope_name,
-            "",
-            "",
-            trim_selects,
-            ancestor_cte_scopes,
-            depth + 1,
-        ) {
+        // A flat UNION can have a deeply nested syntax tree. Check the native
+        // stack at each branch, but keep the depth budget for actual references.
+        match crate::guard::with_optimizer_stack(|| {
+            to_node_inner(
+                branch_column,
+                context,
+                branch_scope_id,
+                dialect,
+                scope_name,
+                "",
+                "",
+                trim_selects,
+                ancestor_cte_scopes,
+                depth,
+            )
+        }) {
             Ok(mut child) => {
                 child.set_branch = Some(set_branch_metadata(scope_expr, branch_ordinal));
                 node.downstream.push(child);
@@ -2367,7 +2371,30 @@ fn derived_column<'a>(
     };
     let stored_names = conservative && dialect == Some(DialectType::Snowflake);
     output_name_position(aliases, name, dialect, stored_names)
+        .or_else(|| default_values_ordinal(source, aliases.len(), name, dialect))
         .map_or(ColumnRef::Name(name), ColumnRef::Index)
+}
+
+/// A star may have expanded a default VALUES heading (e.g. DuckDB col0).
+/// Trace the values at that ordinal unless a column alias replaced it.
+fn default_values_ordinal(
+    source: &Expression,
+    alias_count: usize,
+    name: &str,
+    dialect: Option<DialectType>,
+) -> Option<usize> {
+    let Expression::Values(values) = crate::scope::scope_query(source) else {
+        return None;
+    };
+    let (prefix, first) = crate::resolver::values_column_naming(dialect)?;
+    let heading = normalize_column_name(name, dialect);
+    let number = heading.strip_prefix(prefix)?.parse::<usize>().ok()?;
+    let index = number.checked_sub(first)?;
+    let width = values.expressions.first()?.expressions.len();
+    (index >= alias_count.max(values.column_aliases.len())
+        && index < width
+        && heading == format!("{prefix}{number}"))
+    .then_some(index)
 }
 
 fn attach_pivot_dependencies(

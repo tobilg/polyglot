@@ -336,21 +336,15 @@ impl<'a> Resolver<'a> {
             .expressions
             .first()
             .map_or(0, |row| row.expressions.len());
-        let prefix = match self.dialect {
-            Some(DialectType::Snowflake) => "COLUMN",
-            Some(DialectType::PostgreSQL) => "column",
-            // Default VALUES names are not standardized. Preserve explicit
-            // aliases without inventing names for other dialects.
-            _ => {
-                return values
-                    .column_aliases
-                    .iter()
-                    .map(|alias| alias.name.clone())
-                    .collect()
-            }
+        let Some((prefix, first)) = values_column_naming(self.dialect) else {
+            return values
+                .column_aliases
+                .iter()
+                .map(|alias| alias.name.clone())
+                .collect();
         };
         apply_alias_columns(
-            (1..=width)
+            (first..first + width)
                 .map(|ordinal| format!("{prefix}{ordinal}"))
                 .collect(),
             &values.column_aliases,
@@ -708,10 +702,18 @@ pub(crate) fn apply_alias_columns(
     columns
 }
 
-/// The columns of a relation, renamed in order by its column alias list. The
-/// resolver gives a VALUES list default names in Snowflake and PostgreSQL
-/// only; elsewhere, a list that names each of its columns names them, and a
-/// shorter list leaves them unknown.
+/// Prefix and first ordinal for dialects with known default VALUES headings.
+pub(crate) fn values_column_naming(dialect: Option<DialectType>) -> Option<(&'static str, usize)> {
+    match dialect {
+        Some(DialectType::Snowflake) => Some(("COLUMN", 1)),
+        Some(DialectType::PostgreSQL) => Some(("column", 1)),
+        Some(DialectType::DuckDB) => Some(("col", 0)),
+        _ => None,
+    }
+}
+
+/// For dialects without known VALUES headings, only a complete alias list
+/// determines every column.
 fn aliased_columns(
     relation: &Expression,
     columns: Vec<String>,

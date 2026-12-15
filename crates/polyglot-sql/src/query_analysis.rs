@@ -553,7 +553,6 @@ impl AnalysisSchemaInfo {
 }
 
 struct NullabilityContext<'a> {
-    lineage: RefCell<HashMap<*const Scope, ScopedLineage<'a>>>,
     output_types: RefCell<crate::optimizer::set_operation_types::OutputResolver>,
     schema: Option<&'a AnalysisSchemaInfo>,
     mapping_schema: Option<&'a MappingSchema>,
@@ -585,7 +584,6 @@ impl<'a> NullabilityContext<'a> {
         uncertain_columns: &'a HashMap<(usize, usize), ReferenceConfidence>,
     ) -> Self {
         let mut context = Self {
-            lineage: RefCell::new(HashMap::new()),
             output_types: RefCell::new(crate::optimizer::set_operation_types::OutputResolver::new(
                 dialect,
             )),
@@ -1029,6 +1027,14 @@ fn projection_facts_for_query(
             .resolve(expression)
     });
 
+    // All projections of this scope are computed together. Release its lineage
+    // before visiting the next branch instead of retaining every UNION prefix.
+    let prepared = ScopedLineage::new(
+        scope.clone(),
+        &[],
+        dialect,
+        nullability_context.mapping_schema.map(|s| s as &dyn Schema),
+    );
     expressions
         .iter()
         .enumerate()
@@ -1040,7 +1046,7 @@ fn projection_facts_for_query(
                     .cloned()
                     .or_else(|| projection_name(projection)),
                 projection,
-                expression,
+                &prepared,
                 scope,
                 dialect,
                 nullability_context,
@@ -1203,7 +1209,7 @@ fn projection_fact(
     index: usize,
     name: Option<String>,
     projection: &Expression,
-    _query: &Expression,
+    prepared: &ScopedLineage<'_>,
     scope: &Scope,
     dialect: DialectType,
     nullability_context: &NullabilityContext<'_>,
@@ -1211,15 +1217,6 @@ fn projection_fact(
     let inner = unwrap_projection_alias(projection);
     let is_star = projection_is_star(inner);
     let kind = transform_kind(inner);
-    let mut lineage = nullability_context.lineage.borrow_mut();
-    let prepared = lineage.entry(scope as *const Scope).or_insert_with(|| {
-        ScopedLineage::new(
-            scope.clone(),
-            &[],
-            dialect,
-            nullability_context.mapping_schema.map(|s| s as &dyn Schema),
-        )
-    });
     // A traced node whose leaves are constants has no upstream columns.
     let mut upstream = prepared
         .output(index)
