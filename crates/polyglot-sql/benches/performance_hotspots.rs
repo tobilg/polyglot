@@ -174,6 +174,25 @@ fn bench_validation_and_analysis(c: &mut Criterion) {
         .unwrap();
         let mut group = c.benchmark_group("validation_analysis");
         group.sample_size(10);
+        for branches in [100, 200, 400] {
+            let sql = vec!["SELECT k, n FROM s.t"; branches].join(" UNION ALL ");
+            group.bench_with_input(
+                BenchmarkId::new("analysis_union_all", branches),
+                &sql,
+                |b, sql| {
+                    b.iter(|| {
+                        analyze_query(
+                            black_box(sql),
+                            AnalyzeQueryOptions {
+                                dialect: DialectType::DuckDB,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                    });
+                },
+            );
+        }
         for width in [100, 200, 400] {
             let sql = format!(
                 "SELECT {} FROM t",

@@ -1321,6 +1321,35 @@ impl<'a> ScopedLineage<'a> {
     }
 }
 
+/// Keep the original scope (used for nullability and fallback resolution)
+/// paired with its position in the shared lineage index.
+#[cfg(feature = "generate")]
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionScope<'a> {
+    pub(crate) scope: &'a Scope,
+    lineage: &'a ScopedLineage<'a>,
+    id: ScopeId,
+}
+
+#[cfg(feature = "generate")]
+impl ProjectionScope<'_> {
+    pub(crate) fn branch(self, index: usize) -> Self {
+        let Some(scope) = self.scope.union_scopes.get(index) else {
+            return self;
+        };
+        Self {
+            scope,
+            lineage: self.lineage,
+            id: self.lineage.context.indexed(self.id).union_scopes[index],
+        }
+    }
+
+    pub(crate) fn output(self, ordinal: usize) -> Result<TraceNode> {
+        let ctes = &self.lineage.context.indexed(self.id).cte_scopes;
+        self.lineage.output_at(self.id, ordinal, ctes)
+    }
+}
+
 #[cfg(feature = "generate")]
 impl<'a> ScopedLineage<'a> {
     pub(crate) fn new(
@@ -1417,17 +1446,29 @@ impl<'a> ScopedLineage<'a> {
         node
     }
 
+    pub(crate) fn projection_scope<'s>(&'s self, scope: &'s Scope) -> ProjectionScope<'s> {
+        ProjectionScope {
+            scope,
+            lineage: self,
+            id: self.root,
+        }
+    }
+
     pub(crate) fn output(&self, ordinal: usize) -> Result<TraceNode> {
+        self.output_at(self.root, ordinal, &self.ctes)
+    }
+
+    fn output_at(&self, id: ScopeId, ordinal: usize, ctes: &[ScopeId]) -> Result<TraceNode> {
         to_node_inner(
             ColumnRef::Index(ordinal),
             &self.context,
-            self.root,
+            id,
             self.dialect,
             "",
             "",
             "",
             false,
-            &self.ctes,
+            ctes,
             0,
         )
     }
@@ -1446,18 +1487,7 @@ impl<'a> ScopedLineage<'a> {
             .subquery_scopes
             .get(index)
             .ok_or_else(|| Error::internal("missing scalar subquery scope"))?;
-        to_node_inner(
-            ColumnRef::Index(ordinal),
-            &self.context,
-            scope_id,
-            self.dialect,
-            "",
-            "",
-            "",
-            false,
-            &self.ctes,
-            0,
-        )
+        self.output_at(scope_id, ordinal, &self.ctes)
     }
 }
 

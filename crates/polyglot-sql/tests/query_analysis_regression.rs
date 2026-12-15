@@ -877,6 +877,45 @@ fn wide_union_lineage_reaches_base_tables_past_64_operands() {
 }
 
 #[test]
+fn union_all_branch_projections_use_their_own_scope_without_schema() {
+    // #615: each left branch describes a different prefix of the same chain.
+    // Distinct table names expose any accidental reuse of the root or a sibling.
+    let operands = 40;
+    let sql = (0..operands)
+        .map(|i| format!("SELECT k, n FROM s.t{i}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let analysis = analyze_query(
+        &sql,
+        AnalyzeQueryOptions {
+            dialect: DialectType::DuckDB,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(analysis.set_operations.len(), operands - 1);
+    for (op, last) in analysis.set_operations.iter().zip((1..operands).rev()) {
+        assert_eq!(op.branches.len(), 2);
+        for (branch, range) in op.branches.iter().zip([0..last, last..last + 1]) {
+            assert_eq!(branch.projections.len(), 2);
+            let expected: std::collections::BTreeSet<_> =
+                range.map(|i| format!("s.t{i}")).collect();
+            for (projection, name) in branch.projections.iter().zip(["k", "n"]) {
+                let tables = projection
+                    .upstream
+                    .iter()
+                    .map(|reference| {
+                        assert_eq!(reference.column, name);
+                        reference.table.clone().unwrap()
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(tables, expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_union_lineage_includes_every_distinct_source() {
     let sql = (0..70)
         .map(|i| format!("SELECT k FROM t{i}"))
