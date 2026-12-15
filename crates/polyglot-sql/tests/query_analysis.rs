@@ -1084,6 +1084,75 @@ fn column_use_analysis(sql: &str, with_schema: bool) -> polyglot_sql::QueryAnaly
 }
 
 #[test]
+fn duckdb_qualified_functions_only_depend_on_arguments() {
+    for name in ["o.f", "c.o.f", "\"My Schema\".f"] {
+        let sql = format!("SELECT *, {name}(id) AS w FROM users WHERE {name}(name) > 2");
+        let analysis = column_use_analysis(&sql, true);
+        assert_eq!(analysis.projections.len(), 3, "{sql}");
+        let upstream = &analysis.projections[2].upstream;
+        assert_eq!(upstream.len(), 1, "{sql}: {upstream:?}");
+        assert_eq!(upstream[0].table.as_deref(), Some("users"));
+        assert_eq!(upstream[0].column, "id");
+        let filter = &analysis.column_uses[0].references;
+        assert_eq!(filter.len(), 1, "{sql}: {filter:?}");
+        assert_eq!(filter[0].reference.column, "name");
+        assert_eq!(
+            filter[0].reference.confidence,
+            ReferenceConfidence::Resolved
+        );
+    }
+    for method in ["id.abs()", "u.id.abs()"] {
+        let sql = format!("SELECT {method} AS w FROM users u WHERE {method} > 2");
+        let analysis = column_use_analysis(&sql, true);
+        assert_eq!(analysis.projections[0].upstream[0].column, "id", "{sql}");
+        assert_eq!(analysis.column_uses[0].references[0].reference.column, "id");
+    }
+    let unknown = column_use_analysis("SELECT 1 FROM missing WHERE v.abs() > 0", true);
+    assert_eq!(unknown.column_uses[0].references[0].reference.column, "v");
+}
+
+#[test]
+fn parenthesized_set_branches_resolve_filter_and_join_uses() {
+    for op in ["UNION ALL", "INTERSECT", "EXCEPT"] {
+        let sql = format!(
+            "(SELECT u.id FROM users u WHERE u.name != 'a') {op} \
+             (SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.amount > 3)"
+        );
+        let analysis = column_use_analysis(&sql, true);
+        let mut uses = analysis
+            .column_uses
+            .iter()
+            .flat_map(|fact| &fact.references)
+            .map(|usage| {
+                let span = usage.span.unwrap();
+                assert_eq!(
+                    usage.reference.confidence,
+                    ReferenceConfidence::Resolved,
+                    "{sql}: {usage:?}"
+                );
+                (
+                    &sql[span.start..span.end],
+                    usage.reference.table.as_deref().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![
+            ("c.id", "customers"),
+            ("o.amount", "orders"),
+            ("o.customer_id", "orders"),
+            ("u.name", "users"),
+        ];
+        if op != "UNION ALL" {
+            // The right branch also filters the left branch's output.
+            expected.push(("o.id", "orders"));
+        }
+        uses.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(uses, expected);
+    }
+}
+
+#[test]
 fn analyze_query_reports_filter_uses_without_changing_projection_lineage() {
     use polyglot_sql::ColumnUseContext;
     for with_schema in [false, true] {
@@ -1276,7 +1345,8 @@ fn analyze_query_column_uses_do_not_leak_ctes_or_non_lateral_sources() {
         leaked.references[0].reference.table.as_deref(),
         Some("customers")
     );
-    let analysis = column_use_analysis("SELECT o.id FROM orders o JOIN (SELECT id FROM customers WHERE id = o.id) c ON o.id = c.id", false);
+    let analysis = analyze_query("SELECT o.id FROM orders o JOIN (SELECT id FROM customers WHERE id = o.id) c ON o.id = c.id",
+        AnalyzeQueryOptions { dialect: DialectType::PostgreSQL, ..Default::default() }).unwrap();
     let derived = analysis
         .column_uses
         .iter()
@@ -1292,6 +1362,7 @@ fn analyze_query_column_uses_do_not_leak_ctes_or_non_lateral_sources() {
 fn analyze_query_column_uses_resolve_lateral_outer_references() {
     use polyglot_sql::ColumnUseContext;
     for sql in [
+        "SELECT c.id, l.n FROM customers c, (SELECT COUNT(*) AS n FROM orders o WHERE o.customer_id = c.id) l",
         "SELECT c.id, l.n FROM customers c, LATERAL (SELECT COUNT(*) AS n FROM orders o WHERE o.customer_id = c.id) l",
         "SELECT c.id, l.n FROM customers c CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM orders o WHERE o.customer_id = c.id) l",
     ] {
@@ -1318,6 +1389,47 @@ fn analyze_query_column_uses_resolve_lateral_outer_references() {
             ],
             "{sql}"
         );
+    }
+}
+
+#[test]
+fn duckdb_implicit_lateral_respects_source_order_and_shadowing() {
+    let analysis = column_use_analysis(
+        "SELECT l.k FROM customers c JOIN (SELECT c.id AS k FROM orders WHERE id = c.id) l ON TRUE",
+        true,
+    );
+    let source = &analysis.projections[0].upstream[0];
+    assert_eq!(source.table.as_deref(), Some("customers"), "{source:?}");
+    let filter = analysis
+        .column_uses
+        .iter()
+        .find(|f| f.context == polyglot_sql::ColumnUseContext::Filter)
+        .unwrap();
+    assert_eq!(
+        filter.references[0].reference.table.as_deref(),
+        Some("orders")
+    );
+    assert_eq!(
+        filter.references[1].reference.table.as_deref(),
+        Some("customers")
+    );
+    for (sql, expected) in [
+        (
+            "SELECT 1 FROM customers c, (SELECT 1 FROM orders c WHERE c.id > 0) l",
+            Some("orders"),
+        ),
+        (
+            "SELECT 1 FROM users u, (SELECT 1 WHERE c.id > 0) l, customers c",
+            None,
+        ),
+    ] {
+        let analysis = column_use_analysis(sql, true);
+        let reference = &analysis.column_uses[0].references[0].reference;
+        if let Some(table) = expected {
+            assert_eq!(reference.table.as_deref(), Some(table));
+        } else {
+            assert_eq!(reference.confidence, ReferenceConfidence::Unknown);
+        }
     }
 }
 
@@ -1383,6 +1495,57 @@ fn analyze_query_column_uses_cover_using_and_natural_joins() {
                 && reference.reference.confidence == ReferenceConfidence::Resolved));
     }
     let unknown = column_use_analysis("SELECT 1 FROM orders NATURAL JOIN customers", false);
+    assert_eq!(
+        unknown.column_uses[0].references[0].reference.confidence,
+        ReferenceConfidence::Unknown
+    );
+}
+
+#[test]
+fn grouped_join_keys_use_only_their_own_sources() {
+    for (sql, path, expected) in [
+        (
+            "SELECT o.id FROM (orders o LEFT JOIN customers c USING (id))",
+            "from.expressions[0].joins[0].using",
+            vec!["orders.id", "customers.id"],
+        ),
+        (
+            "SELECT 1 FROM orders CROSS JOIN (users u NATURAL INNER JOIN customers c)",
+            "joins[0].this.joins[0].natural",
+            vec!["users.id", "customers.id", "users.name", "customers.name"],
+        ),
+        (
+            "SELECT 1 FROM (orders o JOIN customers c USING (id)) AS j",
+            "joins[0].using",
+            vec!["orders.id", "customers.id"],
+        ),
+    ] {
+        let analysis = column_use_analysis(sql, true);
+        let [fact] = analysis.column_uses.as_slice() else {
+            panic!("{sql}: {:?}", analysis.column_uses)
+        };
+        assert_eq!(fact.context, polyglot_sql::ColumnUseContext::Join);
+        assert_eq!(fact.expression_path, path);
+        let actual: Vec<_> = fact
+            .references
+            .iter()
+            .map(|usage| {
+                let reference = &usage.reference;
+                assert_eq!(
+                    reference.confidence,
+                    ReferenceConfidence::Resolved,
+                    "{sql}: {reference:?}"
+                );
+                format!(
+                    "{}.{}",
+                    reference.table.as_deref().unwrap(),
+                    reference.column
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    let unknown = column_use_analysis("SELECT 1 FROM (orders NATURAL JOIN customers)", false);
     assert_eq!(
         unknown.column_uses[0].references[0].reference.confidence,
         ReferenceConfidence::Unknown
@@ -2572,7 +2735,7 @@ fn identifier_table_names_preserve_quoted_components() {
             .sources
             .get("o")
             .unwrap_or_else(|| panic!("missing table: {sql}"));
-        let polyglot_sql::Expression::Table(table) = &source.expression else {
+        let polyglot_sql::Expression::Table(table) = &*source.expression else {
             panic!("not a table: {sql}")
         };
         assert_eq!(
@@ -3978,6 +4141,53 @@ fn struct_field_analysis_schema() -> ValidationSchema {
         }]
     }))
     .unwrap()
+}
+
+#[test]
+fn parenthesized_set_operands_in_from_preserve_lineage() {
+    use polyglot_sql::ColumnUseContext;
+    let source =
+        "((SELECT id, name FROM users WHERE id > 1) UNION ALL (SELECT id, name FROM customers))";
+    for sql in [
+        format!("SELECT * FROM {source} AS t"),
+        format!("SELECT id, MAX(name) AS n FROM {source} GROUP BY id"),
+    ] {
+        let analysis = column_use_analysis(&sql, true);
+        assert_eq!(analysis.projections.len(), 2, "{sql}");
+        for (projection, column) in analysis.projections.iter().zip(["id", "name"]) {
+            let tables: Vec<_> = projection
+                .upstream
+                .iter()
+                .map(|reference| {
+                    assert_eq!(reference.column, column);
+                    reference.table.as_deref().unwrap()
+                })
+                .collect();
+            assert_eq!(tables, ["users", "customers"], "{sql}");
+        }
+        let uses = |context| {
+            analysis
+                .column_uses
+                .iter()
+                .filter(|fact| fact.context == context)
+                .flat_map(|fact| &fact.references)
+                .map(|usage| {
+                    assert_eq!(usage.reference.confidence, ReferenceConfidence::Resolved);
+                    (
+                        usage.reference.table.as_deref().unwrap(),
+                        usage.reference.column.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(uses(ColumnUseContext::Filter), [("users", "id")]);
+        if sql.contains("GROUP BY") {
+            assert_eq!(
+                uses(ColumnUseContext::Group),
+                [("users", "id"), ("customers", "id")]
+            );
+        }
+    }
 }
 
 #[test]

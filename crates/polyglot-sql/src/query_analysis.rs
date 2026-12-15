@@ -643,7 +643,7 @@ impl<'a> NullabilityContext<'a> {
         let recursive = with_clause(crate::scope::scope_query(&scope.expression))
             .is_some_and(|with| with.recursive);
         for child in &scope.cte_scopes {
-            if let Expression::Cte(cte) = &child.expression {
+            if let Expression::Cte(cte) = &*child.expression {
                 let name = &cte.alias;
                 let child_id = self.index_scope(child, ctes.clone(), recursive.then_some(name));
                 ctes.insert(
@@ -786,7 +786,7 @@ fn expanded_star_columns(
             }
         }
 
-        match &source.expression {
+        match &*source.expression {
             // The resolver derives PIVOT and UNPIVOT outputs from the IN list.
             Expression::Pivot(_) | Expression::Unpivot(_) => columns.extend(
                 resolver
@@ -2404,7 +2404,7 @@ fn source_columns(
     mapping_schema: Option<&crate::schema::MappingSchema>,
     dialect: DialectType,
 ) -> Vec<String> {
-    match &source.expression {
+    match &*source.expression {
         Expression::Table(table) => mapping_schema
             .and_then(|schema| {
                 schema
@@ -2436,7 +2436,7 @@ fn source_table_name(source: &SourceInfo) -> Option<String> {
 }
 
 fn source_alias(source: &SourceInfo) -> Option<String> {
-    match &source.expression {
+    match &*source.expression {
         Expression::Table(table) => table.alias.as_ref().map(|alias| alias.name.clone()),
         Expression::Subquery(subquery) => subquery.alias.as_ref().map(|alias| alias.name.clone()),
         _ => None,
@@ -2464,7 +2464,7 @@ struct RelationIdentity {
 }
 
 fn source_table_identity(source: &SourceInfo) -> Option<RelationIdentity> {
-    match &source.expression {
+    match &*source.expression {
         Expression::Table(table) => Some(table_identity(table)),
         _ => None,
     }

@@ -85,6 +85,32 @@ impl<'a> Resolver<'a> {
         self
     }
 
+    /// DuckDB overloads the dot in schema.fn(x) and column.fn(x).
+    /// Only discard a possible receiver when every visible source is known.
+    pub(crate) fn is_function_namespace(&self, receiver: &Expression) -> bool {
+        let Expression::Column(column) = receiver else {
+            return false;
+        };
+        if self.dialect != Some(DialectType::DuckDB) || self.schema.is_empty() {
+            return false;
+        }
+        let root = &column.table.as_ref().unwrap_or(&column.name).name;
+        std::iter::once(self.scope)
+            .chain(self.outer_scopes.iter().copied())
+            .all(|scope| {
+                let mut resolver = Resolver::new(scope, self.schema, false);
+                scope.sources.keys().all(|source| {
+                    !source.eq_ignore_ascii_case(root)
+                        && resolver.get_source_columns(source).is_ok_and(|columns| {
+                            !columns.is_empty()
+                                && !columns
+                                    .iter()
+                                    .any(|name| name == "*" || name.eq_ignore_ascii_case(root))
+                        })
+                })
+            })
+    }
+
     pub(crate) fn outer_source_exists(&self, name: &str) -> bool {
         self.outer_scopes.iter().any(|scope| {
             scope.sources.keys().any(|source| {
@@ -219,7 +245,7 @@ impl<'a> Resolver<'a> {
 
     /// Extract column names from a source expression
     fn extract_columns_from_source(&self, source_info: &SourceInfo) -> ResolverResult<Vec<String>> {
-        match &source_info.expression {
+        match &*source_info.expression {
             // ClickHouse ARRAY JOIN item, e.g. `arr AS item`.
             Expression::Alias(alias) if source_info.kind == SourceKind::Virtual => {
                 Ok(alias_output_columns(alias))

@@ -133,7 +133,7 @@ pub use schema::{
 #[cfg(feature = "semantic")]
 pub use scope::{
     build_scope, find_all_in_scope, find_in_scope, traverse_scope, walk_in_scope, ColumnRef, Scope,
-    ScopeType, SourceInfo,
+    ScopeExpression, ScopeType, SourceInfo,
 };
 #[cfg(feature = "time")]
 pub use time::{format_time, is_valid_timezone, subsecond_precision, TIMEZONES};

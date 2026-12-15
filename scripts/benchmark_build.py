@@ -92,8 +92,13 @@ def validate(metrics):
 
 def history_samples(directory, context):
     samples = []
+    current_sha = os.environ.get("GITHUB_SHA")
     for path in sorted(directory.rglob("*.json"), reverse=True):
         data = json.loads(path.read_text())
+        # A release tag can point to a commit already measured on main.
+        # Comparing that commit to itself only measures runner variability.
+        if current_sha and data.get("sha") == current_sha:
+            continue
         if data.get("context") == context:
             validate(data["metrics"])
             samples.append(data["metrics"])

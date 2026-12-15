@@ -34,7 +34,7 @@ struct Frame<'a, 'schema> {
     path: String,
     selected: Scope,
     lineage: &'a LazyLineage<'a, 'schema>,
-    subqueries: Vec<Expression>,
+    subqueries: Vec<crate::scope::ScopeExpression>,
 }
 
 /// The lineage of a scope, built on its first use. Set-operation scopes and
@@ -99,9 +99,12 @@ impl<'schema> Collector<'schema> {
         };
         let query = scope_query(&original.expression);
         self.scan(query, "", &frame, ancestors, filter_branch, true);
+        if let Expression::JoinedTable(_) = query {
+            self.implicit_joins(query, "", &frame, ancestors);
+        }
         if let Expression::Select(select) = query {
             self.table_function_inputs(select, &frame, ancestors);
-            self.implicit_joins(select, path, &frame, ancestors);
+            self.implicit_joins(query, "", &frame, ancestors);
             self.pivot_column_uses(prepared, &frame);
             if select
                 .group_by
@@ -161,6 +164,22 @@ impl<'schema> Collector<'schema> {
                     &resolved[index]
                 } else {
                     child
+                };
+                // qualify_set_operation_operand wraps a parenthesized SELECT
+                // in SELECT * FROM (...) AS alias. Its clauses still belong to
+                // the inner query. Require the change in shape so we never
+                // skip a derived table written by the caller.
+                let qualified = match (
+                    &*child.expression,
+                    &*qualified.expression,
+                    qualified.derived_table_scopes.as_slice(),
+                ) {
+                    (Expression::Subquery(_), Expression::Select(_), [inner])
+                        if kind == "branches" =>
+                    {
+                        inner
+                    }
+                    _ => qualified,
                 };
                 let is_filter = kind == "branches"
                     && (filter_branch
@@ -366,6 +385,20 @@ impl<'schema> Collector<'schema> {
                     }
                 }
                 continue;
+            }
+            if let Expression::MethodCall(call) = node {
+                // Clause uses walk the original tree, before dotted names
+                // have been normalized by qualification.
+                if std::iter::once(frame)
+                    .chain(ancestors.iter().copied())
+                    .all(|owner| {
+                        Resolver::new(&owner.selected, self.schema, false)
+                            .is_function_namespace(&call.this)
+                    })
+                {
+                    pending.extend(call.args.iter().rev().map(|arg| (arg, 1)));
+                    continue;
+                }
             }
             if let Expression::In(predicate) = node {
                 if let Some(query) = &predicate.query {
@@ -833,17 +866,51 @@ impl<'schema> Collector<'schema> {
 
     fn implicit_joins(
         &mut self,
-        select: &crate::expressions::Select,
-        scope_path: &str,
+        relation: &Expression,
+        prefix: &str,
         frame: &Frame<'_, 'schema>,
         ancestors: &[&Frame<'_, 'schema>],
-    ) {
+    ) -> Vec<String> {
+        // Unaliased groups expose their members to later joins. An aliased
+        // group is visited separately as the root of its own derived scope.
         let mut left = Vec::new();
-        if let Some(from) = &select.from {
-            left.extend(from.expressions.iter().filter_map(expression_source_name));
-        }
-        for (index, join) in select.joins.iter().enumerate() {
-            let right = expression_source_name(&join.this);
+        let joins = match relation {
+            Expression::Select(select) => {
+                for (i, source) in select.from.iter().flat_map(|f| &f.expressions).enumerate() {
+                    left.extend(self.implicit_joins(
+                        source,
+                        &format!("from.expressions[{i}]."),
+                        frame,
+                        ancestors,
+                    ));
+                }
+                &select.joins
+            }
+            Expression::JoinedTable(group) if prefix.is_empty() || group.alias.is_none() => {
+                left =
+                    self.implicit_joins(&group.left, &format!("{prefix}left."), frame, ancestors);
+                &group.joins
+            }
+            Expression::JoinedTable(group) => {
+                return group.alias.iter().map(|a| a.name.clone()).collect()
+            }
+            Expression::Paren(paren) => {
+                return self.implicit_joins(
+                    &paren.this,
+                    &format!("{prefix}this."),
+                    frame,
+                    ancestors,
+                )
+            }
+            _ => return expression_source_name(relation).into_iter().collect(),
+        };
+        for (index, join) in joins.iter().enumerate() {
+            let right = self.implicit_joins(
+                &join.this,
+                &format!("{prefix}joins[{index}].this."),
+                frame,
+                ancestors,
+            );
             let natural = matches!(
                 join.kind,
                 JoinKind::Natural
@@ -858,18 +925,25 @@ impl<'schema> Collector<'schema> {
                         !columns.is_empty() && !columns.iter().any(|name| name == "*")
                     })
                 };
-                let right_columns = right.as_ref().and_then(|name| columns(&mut resolver, name));
+                let right_columns: Option<Vec<_>> = right
+                    .iter()
+                    .map(|name| columns(&mut resolver, name))
+                    .collect();
                 let left_columns: Option<Vec<_>> = left
                     .iter()
                     .map(|name| columns(&mut resolver, name))
                     .collect();
                 let mut keys = join.using.clone();
-                let complete = right_columns.is_some() && left_columns.is_some();
+                let complete = !left.is_empty()
+                    && !right.is_empty()
+                    && right_columns.is_some()
+                    && left_columns.is_some();
                 if natural && complete {
                     keys = right_columns
                         .as_ref()
                         .unwrap()
                         .iter()
+                        .flatten()
                         .filter(|name| {
                             left_columns
                                 .as_ref()
@@ -920,9 +994,9 @@ impl<'schema> Collector<'schema> {
                 }
                 self.facts.push(ColumnUseFact {
                     context: ColumnUseContext::Join,
-                    scope_path: scope_path.to_string(),
+                    scope_path: frame.path.clone(),
                     expression_path: format!(
-                        "joins[{index}].{}",
+                        "{prefix}joins[{index}].{}",
                         if natural { "natural" } else { "using" }
                     ),
                     expression_sql: if natural {
@@ -942,6 +1016,7 @@ impl<'schema> Collector<'schema> {
             }
             left.extend(right);
         }
+        left
     }
 }
 

@@ -843,7 +843,7 @@ fn wide_union_lineage_reaches_base_tables_past_64_operands() {
         ]}
     ]}))
     .unwrap();
-    for operands in [64, 65, 100] {
+    for operands in [64, 65, 100, 128, 200] {
         let sql = vec!["(SELECT k, v FROM s.t)"; operands].join(" UNION ALL ");
         let analysis = analyze_query(
             &sql,

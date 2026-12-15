@@ -52,7 +52,7 @@ pub fn eliminate_joins(expression: Expression) -> Expression {
             continue;
         }
 
-        let select = match &scope.expression {
+        let select = match &*scope.expression {
             Expression::Select(s) => s.clone(),
             _ => continue,
         };

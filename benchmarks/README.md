@@ -25,8 +25,10 @@ shared library sizes. Download the `build-timings` artifact for Cargo's reports.
 
 The baseline is the median of up to five compatible measurements from the
 last ten successful main pushes. The runner OS, compiler, job count and
-wrapper must match. With no match, CI builds the pinned 0.14.7 revision on the
-same runner first. This also covers a toolchain change or expired history.
+wrapper must match. CI excludes measurements of the commit under test so a
+release tag cannot set its own baseline through a prior push to main.
+If no compatible measurements remain, CI builds the pinned 0.14.7 revision
+on the same runner first.
 A timing failure alone triggers one clean retry. Size or memory failures
 block immediately. Only successful main pushes contribute to future baselines.
 

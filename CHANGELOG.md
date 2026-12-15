@@ -4,6 +4,45 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.9] - 2026-12-15
+
+### Changed
+
+- Rust scope construction and query analysis use less memory for long chains
+  of set operations and deeply nested subqueries. Scopes share query nodes.
+  The public fields `Scope.expression` and `SourceInfo.expression` now hold
+  `ScopeExpression` handles. Match on `&*scope.expression`, clone the handle
+  to share the tree, or use `(*scope.expression).clone()` for an independent
+  `Expression`. Mutable access detaches the node. Constructors still accept
+  an owned `Expression`.
+  ([#614](https://github.com/tobilg/polyglot/issues/614))
+
+### Fixed
+
+- DuckDB query analysis resolves filter and join references inside
+  parenthesized branches of `UNION`, `INTERSECT`, and `EXCEPT`.
+  ([#608](https://github.com/tobilg/polyglot/issues/608))
+- DuckDB `columnUses` includes the keys from both sides of `USING` and
+  `NATURAL` joins inside parentheses.
+  ([#609](https://github.com/tobilg/polyglot/issues/609))
+- DuckDB query analysis expands stars and traces columns to their base tables
+  when a set operation in `FROM` has parenthesized branches, with or without
+  a derived table alias.
+  ([#610](https://github.com/tobilg/polyglot/issues/610))
+- DuckDB subqueries in `FROM` can reference earlier tables without an explicit
+  `LATERAL` keyword. Local names take precedence.
+  ([#611](https://github.com/tobilg/polyglot/issues/611))
+- With a schema, DuckDB query analysis distinguishes schema- and
+  catalog-qualified function calls from methods on columns. Function
+  qualifiers no longer appear as input columns or prevent star expansion.
+  ([#612](https://github.com/tobilg/polyglot/issues/612))
+- DuckDB accepts sample sizes without parentheses in `TABLESAMPLE`, including
+  `TABLESAMPLE 10 PERCENT` and `TABLESAMPLE 10%`.
+  ([#613](https://github.com/tobilg/polyglot/issues/613))
+- The downstream build benchmark excludes the commit under test from its
+  baseline, even when a release tag points to a commit already measured on
+  `main`.
+
 ## [0.14.8] - 2026-12-15
 
 ### Fixed
@@ -2679,6 +2718,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.9]: https://github.com/tobilg/polyglot/compare/v0.14.8...v0.14.9
 [0.14.8]: https://github.com/tobilg/polyglot/compare/v0.14.7...v0.14.8
 [0.14.7]: https://github.com/tobilg/polyglot/compare/v0.14.6...v0.14.7
 [0.14.6]: https://github.com/tobilg/polyglot/compare/v0.14.5...v0.14.6

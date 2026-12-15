@@ -48,6 +48,24 @@ class BuildBudgetTests(unittest.TestCase):
         self.assertEqual(self.run_budget(self.baseline), (0, ["candidate"]))
         self.assertIn("static_bytes | 100 | 100", (self.root / "summary").read_text())
 
+    @patch.dict(os.environ, GITHUB_SHA="current")
+    def test_tag_with_only_its_own_main_build_uses_local_reference(self):
+        data = {"context": self.context, "sha": "current", "metrics": self.baseline}
+        (self.history / "main.json").write_text(json.dumps(data))
+        reference = dict(self.baseline, seconds=155)
+        candidate = dict(self.baseline, seconds=153)
+        self.assertEqual(self.run_budget(reference, candidate), (0, ["reference", "candidate"]))
+        self.assertIn("seconds | 155 | 153", (self.root / "summary").read_text())
+
+    @patch.dict(os.environ, GITHUB_SHA="current")
+    def test_same_commit_cannot_raise_the_budget_for_a_tag(self):
+        slow = dict(self.baseline, seconds=150)
+        for sha, metrics in [("prior", self.baseline), ("current", slow)]:
+            data = {"context": self.context, "sha": sha, "metrics": metrics}
+            (self.history / f"{sha}.json").write_text(json.dumps(data))
+        self.assertEqual(self.run_budget(slow, slow), (1, ["candidate", "retry"]))
+        self.assertFalse((self.output / "metrics.json").exists())
+
     def test_cold_start_fails_on_size_or_memory_regressions(self):
         for key in ("static_bytes", "shared_bytes", "peak_rss_kib"):
             with self.subTest(key=key):

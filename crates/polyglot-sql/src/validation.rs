@@ -2928,7 +2928,7 @@ fn source_has_column(
     let strategy = get_normalization_strategy(Some(dialect));
     let expected = normalize_identifier(column.clone(), strategy).name;
     if let Some(Expression::Table(table)) =
-        scope.sources.get(source).map(|source| &source.expression)
+        scope.sources.get(source).map(|source| &*source.expression)
     {
         if table.column_aliases.is_empty() {
             // MappingSchema has already normalized each declared physical column.
@@ -2959,7 +2959,7 @@ fn source_display_name(scope: &crate::scope::Scope, source_name: &str) -> String
     scope
         .sources
         .get(source_name)
-        .map(|source| match &source.expression {
+        .map(|source| match &*source.expression {
             Expression::Table(table) => lower(&table_ref_display_name(table)),
             _ => lower(source_name),
         })
@@ -3062,7 +3062,7 @@ fn bind_scope_projection_aliases(
     check_types: bool,
     bindings: &mut ProjectionAliasBindings,
 ) {
-    let Expression::Select(select) = &scope.expression else {
+    let Expression::Select(select) = &*scope.expression else {
         return;
     };
     if !select
@@ -3103,7 +3103,7 @@ fn bind_scope_projection_aliases(
         scope
             .cte_sources
             .values()
-            .filter_map(|source| match &source.expression {
+            .filter_map(|source| match &*source.expression {
                 Expression::Cte(cte) => Some(cte.as_ref().clone()),
                 _ => None,
             })
@@ -3113,7 +3113,7 @@ fn bind_scope_projection_aliases(
     };
     ctes.sort_by_key(|cte| cte.alias.span.map(|span| span.start));
     let mut aliases = HashMap::<String, Option<DataType>>::new();
-    let Expression::Select(select) = &mut scope.expression else {
+    let Expression::Select(select) = &mut *scope.expression else {
         unreachable!()
     };
     // Keep the original sources/CTEs for scoped type inference, without copying
@@ -3459,7 +3459,7 @@ fn validate_scope_columns(
         ..
     } = options;
     let mut errors = Vec::new();
-    let Expression::Select(select) = &scope.expression else {
+    let Expression::Select(select) = &*scope.expression else {
         return errors;
     };
 

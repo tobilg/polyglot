@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "polyglot-sql"
-version = "0.14.8"
+version = "0.14.9"
 dependencies = [
  "criterion",
  "once_cell",
@@ -619,11 +619,12 @@ dependencies = [
  "thiserror 1.0.69",
  "ts-rs",
  "unicode-segmentation",
+ "yoke",
 ]
 
 [[package]]
 name = "polyglot-sql-ast-derive"
-version = "0.14.8"
+version = "0.14.9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -632,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "polyglot-sql-ffi"
-version = "0.14.8"
+version = "0.14.9"
 dependencies = [
  "cbindgen",
  "polyglot-sql",
@@ -642,11 +643,11 @@ dependencies = [
 
 [[package]]
 name = "polyglot-sql-function-catalogs"
-version = "0.14.8"
+version = "0.14.9"
 
 [[package]]
 name = "polyglot-sql-python"
-version = "0.14.8"
+version = "0.14.9"
 dependencies = [
  "polyglot-sql",
  "pyo3",
@@ -657,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "polyglot-sql-wasi"
-version = "0.14.8"
+version = "0.14.9"
 dependencies = [
  "polyglot-sql",
  "serde",
@@ -666,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "polyglot-sql-wasm"
-version = "0.14.8"
+version = "0.14.9"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -963,6 +964,12 @@ name = "slab"
 version = "0.4.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a2ae44ef20feb57a68b23d846850f861394c2e02dc425a50098ae8c90267589"
+
+[[package]]
+name = "stable_deref_trait"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stacker"
@@ -1458,6 +1465,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
+name = "yoke"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abe8c5fda708d9ca3df187cae8bfb9ceda00dd96231bed36e445a1a48e66f9ca"
+dependencies = [
+ "stable_deref_trait",
+ "zerofrom",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1476,6 +1493,12 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "zerofrom"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69faa1f2a1ea75661980b013019ed6687ed0e83d069bc1114e2cc74c6c04c4df"
 
 [[package]]
 name = "zmij"

@@ -130,7 +130,7 @@ pub(crate) fn qualified_source_name<'a>(
 /// A lightweight resolution view containing only selected sources. CTE
 /// declarations remain available, but do not themselves cause ambiguity.
 pub(crate) fn selected_reference_scope(scope: &Scope) -> Scope {
-    let mut selected = Scope::new(scope_query(&scope.expression).clone());
+    let mut selected = Scope::new(scope.expression.project(scope_query(&scope.expression)));
     selected.dialect = scope.dialect;
     selected.cte_sources = scope.cte_sources.clone();
     selected.sources = selected_reference_sources(scope)
@@ -159,11 +159,90 @@ pub(crate) fn selected_reference_sources(scope: &Scope) -> HashMap<String, &Sour
         .collect()
 }
 
+/// An owned handle to a query node. Child scopes share the root AST even
+/// when cloned or retained after the input query and parent scope are dropped.
+/// Match on `&*scope.expression` and use `(*scope.expression).clone()` when
+/// an independent `Expression` is needed. Mutable access detaches this node.
+#[derive(Clone)]
+pub struct ScopeExpression(ExpressionStorage);
+
+#[derive(Clone)]
+enum ExpressionStorage {
+    Root(std::sync::Arc<Expression>),
+    Node(yoke::Yoke<&'static Expression, std::sync::Arc<Expression>>),
+}
+
+impl ScopeExpression {
+    // Reborrow from the shared AST, never from the caller's lifetime. Search
+    // breadth-first: both set operands and FROM bindings are immediate children,
+    // even when the first operand contains hundreds of nested queries.
+    fn project(&self, target: &Expression) -> Self {
+        if std::ptr::eq(&**self, target) {
+            return self.clone();
+        }
+        let matches = |node: &&Expression| std::ptr::eq(*node, target);
+        let node = match &self.0 {
+            ExpressionStorage::Root(root) => yoke::Yoke::attach_to_cart(root.clone(), |root| {
+                root.bfs()
+                    .find(matches)
+                    .expect("scope node belongs to root query")
+            }),
+            ExpressionStorage::Node(parent) => parent.map_project_cloned(|parent, _| {
+                parent
+                    .bfs()
+                    .find(matches)
+                    .expect("scope node belongs to parent query")
+            }),
+        };
+        Self(ExpressionStorage::Node(node))
+    }
+}
+
+impl From<Expression> for ScopeExpression {
+    fn from(expression: Expression) -> Self {
+        Self(ExpressionStorage::Root(std::sync::Arc::new(expression)))
+    }
+}
+
+impl std::ops::Deref for ScopeExpression {
+    type Target = Expression;
+    fn deref(&self) -> &Expression {
+        match &self.0 {
+            ExpressionStorage::Root(root) => root,
+            ExpressionStorage::Node(node) => node.get(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for ScopeExpression {
+    fn deref_mut(&mut self) -> &mut Expression {
+        if let ExpressionStorage::Node(node) = &self.0 {
+            *self = Self::from((**node.get()).clone());
+        }
+        match &mut self.0 {
+            ExpressionStorage::Root(root) => std::sync::Arc::make_mut(root),
+            ExpressionStorage::Node(_) => unreachable!(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ScopeExpression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq for ScopeExpression {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(&**self, &**other) || **self == **other
+    }
+}
+
 /// Information about a source (table or subquery) in a scope
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
     /// The source expression (Table or subquery)
-    pub expression: Expression,
+    pub expression: ScopeExpression,
     /// Whether this source is a scope (vs. a plain table)
     pub is_scope: bool,
     /// Semantic source kind for lineage consumers.
@@ -175,9 +254,9 @@ pub struct SourceInfo {
 }
 
 impl SourceInfo {
-    pub fn new(expression: Expression, is_scope: bool, kind: SourceKind) -> Self {
+    pub fn new(expression: impl Into<ScopeExpression>, is_scope: bool, kind: SourceKind) -> Self {
         Self {
-            expression,
+            expression: expression.into(),
             is_scope,
             kind,
             alias: None,
@@ -213,7 +292,7 @@ pub struct ColumnRef {
 pub struct Scope {
     dialect: Option<crate::DialectType>,
     /// The expression at the root of this scope
-    pub expression: Expression,
+    pub expression: ScopeExpression,
 
     /// Type of this scope relative to its parent
     pub scope_type: ScopeType,
@@ -268,9 +347,9 @@ pub struct Scope {
 
 impl Scope {
     /// Create a new root scope
-    pub fn new(expression: Expression) -> Self {
+    pub fn new(expression: impl Into<ScopeExpression>) -> Self {
         Self {
-            expression,
+            expression: expression.into(),
             dialect: None,
             scope_type: ScopeType::Root,
             sources: HashMap::new(),
@@ -305,14 +384,14 @@ impl Scope {
     }
 
     /// Create a child scope branching from this one
-    pub fn branch(&self, expression: Expression, scope_type: ScopeType) -> Self {
+    pub fn branch(&self, expression: impl Into<ScopeExpression>, scope_type: ScopeType) -> Self {
         self.branch_with_options(expression, scope_type, None, None, None)
     }
 
     /// Create a child scope with additional options
     pub fn branch_with_options(
         &self,
-        expression: Expression,
+        expression: impl Into<ScopeExpression>,
         scope_type: ScopeType,
         sources: Option<HashMap<String, SourceInfo>>,
         lateral_sources: Option<HashMap<String, SourceInfo>>,
@@ -323,7 +402,7 @@ impl Scope {
             || scope_type == ScopeType::Udtf;
 
         Self {
-            expression,
+            expression: expression.into(),
             dialect: self.dialect,
             scope_type,
             sources: sources.unwrap_or_default(),
@@ -351,7 +430,12 @@ impl Scope {
     }
 
     /// Add a source to this scope
-    pub fn add_source(&mut self, name: String, expression: Expression, is_scope: bool) {
+    pub fn add_source(
+        &mut self,
+        name: String,
+        expression: impl Into<ScopeExpression>,
+        is_scope: bool,
+    ) {
         let kind = if is_scope {
             SourceKind::DerivedTable
         } else {
@@ -367,7 +451,7 @@ impl Scope {
     }
 
     /// Add a virtual source such as UNNEST / UDTF.
-    pub fn add_virtual_source(&mut self, alias: String, expression: Expression) {
+    pub fn add_virtual_source(&mut self, alias: String, expression: impl Into<ScopeExpression>) {
         let lineage_name = self.next_virtual_source_name();
         let info = SourceInfo::new(expression, false, SourceKind::Virtual)
             .with_alias(alias.clone())
@@ -385,7 +469,12 @@ impl Scope {
     }
 
     /// Add a lateral source to this scope
-    pub fn add_lateral_source(&mut self, name: String, expression: Expression, is_scope: bool) {
+    pub fn add_lateral_source(
+        &mut self,
+        name: String,
+        expression: impl Into<ScopeExpression>,
+        is_scope: bool,
+    ) {
         let kind = if is_scope {
             SourceKind::DerivedTable
         } else {
@@ -398,9 +487,9 @@ impl Scope {
     }
 
     /// Add a CTE source to this scope
-    pub fn add_cte_source(&mut self, name: String, expression: Expression) {
+    pub fn add_cte_source(&mut self, name: String, expression: impl Into<ScopeExpression>) {
         let info = SourceInfo::new(expression, true, SourceKind::Cte);
-        let key = match &info.expression {
+        let key = match &*info.expression {
             Expression::Cte(cte) => cte_binding_key(&cte.alias, self.dialect),
             _ => name.clone(),
         };
@@ -564,7 +653,7 @@ impl Scope {
         for scope in self.traverse() {
             for (_, source_info) in scope.sources.iter() {
                 if source_info.is_scope {
-                    let id = &source_info.expression as *const _ as usize;
+                    let id = &*source_info.expression as *const _ as usize;
                     *counts.entry(id).or_insert(0) += 1;
                 }
             }
@@ -753,7 +842,8 @@ pub(crate) fn build_scope_for_dialect(
     let mut root = Scope::new(expression.clone());
     root.dialect = dialect;
     root.cte_sources = ctes.clone();
-    build_scope_impl(expression, &mut root);
+    let tree = root.expression.clone();
+    build_scope_impl(&tree, &mut root);
     root
 }
 
@@ -798,51 +888,24 @@ fn build_scope_node(expression: &Expression, current_scope: &mut Scope) {
             let mut preceding_sources = HashSet::new();
             add_join_group_to_scope(joined, current_scope, &mut preceding_sources);
         }
-        Expression::Union(union) => {
-            if let Some(with) = &union.with {
+        Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_) => {
+            let (left, right, with) = match expression {
+                Expression::Union(op) => (&op.left, &op.right, &op.with),
+                Expression::Intersect(op) => (&op.left, &op.right, &op.with),
+                Expression::Except(op) => (&op.left, &op.right, &op.with),
+                _ => unreachable!(),
+            };
+            if let Some(with) = with {
                 process_ctes(with, current_scope);
             }
-
-            let mut left_scope = current_scope.branch(union.left.clone(), ScopeType::SetOperation);
-            build_scope_impl(&union.left, &mut left_scope);
-
-            let mut right_scope =
-                current_scope.branch(union.right.clone(), ScopeType::SetOperation);
-            build_scope_impl(&union.right, &mut right_scope);
-
-            current_scope.union_scopes.push(left_scope);
-            current_scope.union_scopes.push(right_scope);
-        }
-        Expression::Intersect(intersect) => {
-            if let Some(with) = &intersect.with {
-                process_ctes(with, current_scope);
+            for operand in [left, right] {
+                let mut branch = current_scope.branch(
+                    current_scope.expression.project(operand),
+                    ScopeType::SetOperation,
+                );
+                build_scope_impl(operand, &mut branch);
+                current_scope.union_scopes.push(branch);
             }
-
-            let mut left_scope =
-                current_scope.branch(intersect.left.clone(), ScopeType::SetOperation);
-            build_scope_impl(&intersect.left, &mut left_scope);
-
-            let mut right_scope =
-                current_scope.branch(intersect.right.clone(), ScopeType::SetOperation);
-            build_scope_impl(&intersect.right, &mut right_scope);
-
-            current_scope.union_scopes.push(left_scope);
-            current_scope.union_scopes.push(right_scope);
-        }
-        Expression::Except(except) => {
-            if let Some(with) = &except.with {
-                process_ctes(with, current_scope);
-            }
-
-            let mut left_scope = current_scope.branch(except.left.clone(), ScopeType::SetOperation);
-            build_scope_impl(&except.left, &mut left_scope);
-
-            let mut right_scope =
-                current_scope.branch(except.right.clone(), ScopeType::SetOperation);
-            build_scope_impl(&except.right, &mut right_scope);
-
-            current_scope.union_scopes.push(left_scope);
-            current_scope.union_scopes.push(right_scope);
         }
         Expression::CreateTable(create) => {
             // Handle CREATE TABLE ... AS [WITH ...] SELECT ...
@@ -879,14 +942,14 @@ pub(crate) fn cte_binding_key(name: &Identifier, dialect: Option<crate::DialectT
 fn process_ctes(with: &crate::expressions::With, current_scope: &mut Scope) {
     for cte in &with.ctes {
         let cte_name = cte.alias.name.clone();
-        let cte_expr = Expression::Cte(Box::new(cte.clone()));
+        let cte_expr = ScopeExpression::from(Expression::Cte(Box::new(cte.clone())));
         let mut cte_scope = current_scope.branch(cte_expr.clone(), ScopeType::Cte);
 
         if with.recursive && cte_body_self_references(cte) {
             cte_scope.add_cte_source(cte_name.clone(), cte_expr.clone());
         }
 
-        build_scope_impl(&cte.this, &mut cte_scope);
+        build_scope_impl(scope_query(&cte_expr), &mut cte_scope);
         current_scope.add_cte_source(cte_name, cte_expr);
         current_scope.cte_scopes.push(cte_scope);
     }
@@ -921,6 +984,22 @@ fn add_join_group_to_scope(
     }
     for lateral_view in &joined.lateral_views {
         add_lateral_view_to_scope(lateral_view, scope);
+    }
+}
+
+/// DuckDB infers LATERAL for subqueries without changing the written SQL.
+pub(crate) fn is_lateral_source(
+    expression: &Expression,
+    dialect: Option<crate::DialectType>,
+) -> bool {
+    match expression {
+        Expression::Lateral(_) => true,
+        Expression::Subquery(subquery) => {
+            subquery.lateral || dialect == Some(crate::DialectType::DuckDB)
+        }
+        Expression::Alias(alias) => is_lateral_source(&alias.this, dialect),
+        Expression::Paren(paren) => is_lateral_source(&paren.this, dialect),
+        _ => false,
     }
 }
 
@@ -1027,8 +1106,11 @@ fn add_table_to_scope(
                 .map(|a| a.name.clone())
                 .unwrap_or_default();
 
-            let mut derived_scope = scope.branch(subquery.this.clone(), ScopeType::DerivedTable);
-            if subquery.lateral {
+            let mut derived_scope = scope.branch(
+                scope.expression.project(&subquery.this),
+                ScopeType::DerivedTable,
+            );
+            if is_lateral_source(expr, scope.dialect) {
                 derived_scope.is_lateral = true;
                 derived_scope.can_be_correlated = true;
                 derived_scope.lateral_sources = preceding_sources
@@ -1043,15 +1125,16 @@ fn add_table_to_scope(
             }
             build_scope_impl(&subquery.this, &mut derived_scope);
 
-            scope.add_source(name.clone(), expr.clone(), true);
+            scope.add_source(name.clone(), scope.expression.project(expr), true);
             scope.derived_table_scopes.push(derived_scope);
             Some(name)
         }
         Expression::JoinedTable(joined) => {
             let alias = joined.alias.as_ref()?;
-            let mut derived_scope = scope.branch(expr.clone(), ScopeType::DerivedTable);
+            let mut derived_scope =
+                scope.branch(scope.expression.project(expr), ScopeType::DerivedTable);
             build_scope_impl(expr, &mut derived_scope);
-            scope.add_source(alias.name.clone(), expr.clone(), true);
+            scope.add_source(alias.name.clone(), scope.expression.project(expr), true);
             scope.derived_table_scopes.push(derived_scope);
             Some(alias.name.clone())
         }
@@ -1087,7 +1170,7 @@ fn add_table_to_scope(
                 .map(|column| column.name.clone())
                 .collect::<Vec<_>>();
             let mut derived_scope = scope.branch_with_options(
-                alias.this.clone(),
+                scope.expression.project(&alias.this),
                 ScopeType::DerivedTable,
                 None,
                 None,
@@ -1095,7 +1178,11 @@ fn add_table_to_scope(
             );
             build_scope_impl(&alias.this, &mut derived_scope);
 
-            scope.add_source(alias.alias.name.clone(), expr.clone(), true);
+            scope.add_source(
+                alias.alias.name.clone(),
+                scope.expression.project(expr),
+                true,
+            );
             scope.derived_table_scopes.push(derived_scope);
             Some(alias.alias.name.clone())
         }
@@ -1118,7 +1205,11 @@ fn add_table_to_scope(
                 pivot_source_name(&pivot.this, pivot.alias.as_ref().map(|a| a.name.as_str()));
             scope.add_source_info(
                 name.clone(),
-                SourceInfo::new(expr.clone(), false, SourceKind::DerivedTable),
+                SourceInfo::new(
+                    scope.expression.project(expr),
+                    false,
+                    SourceKind::DerivedTable,
+                ),
             );
             add_pivot_inner_scope(&pivot.this, scope);
             Some(name)
@@ -1130,7 +1221,11 @@ fn add_table_to_scope(
             );
             scope.add_source_info(
                 name.clone(),
-                SourceInfo::new(expr.clone(), false, SourceKind::DerivedTable),
+                SourceInfo::new(
+                    scope.expression.project(expr),
+                    false,
+                    SourceKind::DerivedTable,
+                ),
             );
             add_pivot_inner_scope(&unpivot.this, scope);
             Some(name)
@@ -1261,7 +1356,10 @@ fn pivot_source_name(source: &Expression, explicit_alias: Option<&str>) -> Strin
 fn add_pivot_inner_scope(source: &Expression, scope: &mut Scope) {
     match source {
         Expression::Subquery(subquery) => {
-            let mut derived_scope = scope.branch(subquery.this.clone(), ScopeType::DerivedTable);
+            let mut derived_scope = scope.branch(
+                scope.expression.project(&subquery.this),
+                ScopeType::DerivedTable,
+            );
             build_scope_impl(&subquery.this, &mut derived_scope);
             scope.derived_table_scopes.push(derived_scope);
         }
@@ -1350,7 +1448,8 @@ fn collect_subqueries_in_expr(
             continue;
         }
 
-        let mut sub_scope = parent_scope.branch(query.clone(), ScopeType::Subquery);
+        let mut sub_scope =
+            parent_scope.branch(parent_scope.expression.project(query), ScopeType::Subquery);
         sub_scope.parent_projection = projection;
         build_scope_impl(query, &mut sub_scope);
         parent_scope.subquery_scopes.push(sub_scope);
@@ -1765,6 +1864,52 @@ mod tests {
     }
 
     #[test]
+    fn set_operands_share_the_parent_tree() {
+        let sql = vec!["SELECT k FROM t"; 100].join(" UNION ALL ");
+        let root = parse_and_build_scope(&sql);
+        let mut scope = &root;
+        for _ in 1..100 {
+            let Expression::Union(union) = &*scope.expression else {
+                panic!("expected UNION")
+            };
+            let [left, right] = scope.union_scopes.as_slice() else {
+                panic!("expected two branches")
+            };
+            assert!(std::ptr::eq(&union.left, &*left.expression));
+            assert!(std::ptr::eq(&union.right, &*right.expression));
+            scope = left;
+        }
+    }
+
+    #[test]
+    fn nested_scopes_share_sources_and_detach_on_mutation() {
+        let mut child = {
+            let root =
+                parse_and_build_scope("SELECT q.k FROM (SELECT k FROM (SELECT k FROM t) x) q");
+            let Expression::Select(select) = &*root.expression else {
+                unreachable!()
+            };
+            let source = &select.from.as_ref().unwrap().expressions[0];
+            assert!(std::ptr::eq(source, &*root.sources["q"].expression));
+            let Expression::Subquery(query) = source else {
+                unreachable!()
+            };
+            let child = &root.derived_table_scopes[0];
+            assert!(std::ptr::eq(&query.this, &*child.expression));
+            child.clone()
+        };
+        let original = child.clone();
+        assert!(std::ptr::eq(&*child.expression, &*original.expression));
+        let Expression::Select(select) = &mut *child.expression else {
+            unreachable!()
+        };
+        select.expressions.clear();
+        assert!(!std::ptr::eq(&*child.expression, &*original.expression));
+        assert_eq!(original.output_columns(), ["k"]);
+        assert!(child.output_columns().is_empty());
+    }
+
+    #[test]
     fn unaliased_join_members_are_visible_to_following_lateral_relations() {
         let scope = parse_and_build_scope(
             "SELECT d.id FROM alpha a JOIN (beta b JOIN gamma c ON b.id = c.id) \
@@ -1873,7 +2018,7 @@ mod tests {
         .unwrap();
         let scope = build_scope(&ast);
         assert_eq!(scope.sources.len(), 2);
-        let Expression::Table(orders) = &scope.sources["o"].expression else {
+        let Expression::Table(orders) = &*scope.sources["o"].expression else {
             panic!("expected a table source");
         };
         assert_eq!(orders.catalog.as_ref().unwrap().name, "db");

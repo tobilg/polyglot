@@ -992,7 +992,7 @@ fn merge_where_conditions(outer_where: Option<&Where>, inner_cond: &Expression) 
 
 /// Check if an inner select can be merged into an outer query
 pub fn is_mergeable(outer_scope: &Scope, inner_scope: &Scope, leave_tables_isolated: bool) -> bool {
-    let inner_select = &inner_scope.expression;
+    let inner_select = &*inner_scope.expression;
 
     if let Expression::Select(inner) = inner_select {
         if inner.distinct || inner.distinct_on.is_some() {

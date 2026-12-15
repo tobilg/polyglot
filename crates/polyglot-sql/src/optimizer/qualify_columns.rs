@@ -197,16 +197,6 @@ fn qualify_query(
     })
 }
 
-fn is_lateral_source(expression: &Expression) -> bool {
-    match expression {
-        Expression::Lateral(_) => true,
-        Expression::Subquery(subquery) => subquery.lateral,
-        Expression::Alias(alias) => is_lateral_source(&alias.this),
-        Expression::Paren(paren) => is_lateral_source(&paren.this),
-        _ => false,
-    }
-}
-
 fn qualify_query_inner(
     mut expression: Expression,
     schema: &dyn Schema,
@@ -271,7 +261,7 @@ fn qualify_query_inner(
             let sources = std::mem::take(&mut from.expressions);
             for source in sources {
                 let mut visible_outer = outer.to_vec();
-                if is_lateral_source(&source) {
+                if crate::scope::is_lateral_source(&source, dialect) {
                     visible_outer.push(selected_reference_scope(&build_scope_for_dialect(
                         &Expression::Select(select.clone()),
                         &ctes,
@@ -285,7 +275,7 @@ fn qualify_query_inner(
         }
         for mut join in joins {
             let mut visible_outer = outer.to_vec();
-            if is_lateral_source(&join.this)
+            if crate::scope::is_lateral_source(&join.this, dialect)
                 || matches!(
                     join.kind,
                     JoinKind::Lateral
@@ -383,7 +373,7 @@ pub fn validate_qualify_columns(expression: &Expression) -> QualifyColumnsResult
     let mut all_unqualified = Vec::new();
 
     for scope in traverse_scope(expression) {
-        if let Expression::Select(_) = &scope.expression {
+        if let Expression::Select(_) = &*scope.expression {
             // Get unqualified columns from this scope
             let unqualified = get_unqualified_columns(&scope);
 
@@ -857,6 +847,22 @@ pub(crate) fn normalize_dotted_columns_in_expression(
 ) -> QualifyColumnsResult<()> {
     let resolver = RefCell::new(resolver);
     let transformed = transform_in_scope(expression.clone(), |node| {
+        if let Expression::MethodCall(mut call) = node {
+            if resolver.borrow().is_function_namespace(&call.this) {
+                if let Expression::Column(column) = &call.this {
+                    // Retain identifier quoting for both schema and catalog.
+                    call.this = match &column.table {
+                        Some(catalog) => Expression::Dot(Box::new(DotAccess {
+                            this: Expression::Identifier(catalog.clone()),
+                            field: column.name.clone(),
+                            inferred_type: None,
+                        })),
+                        None => Expression::Identifier(column.name.clone()),
+                    };
+                }
+            }
+            return Ok(Expression::MethodCall(call));
+        }
         let Expression::Column(column) = node else {
             return Ok(node);
         };
@@ -1121,7 +1127,7 @@ fn expand_stars(
 /// becomes:
 /// `SELECT a + b AS _col_0 FROM t`
 pub fn qualify_outputs(scope: &Scope) -> QualifyColumnsResult<()> {
-    if let Expression::Select(mut select) = scope.expression.clone() {
+    if let Expression::Select(mut select) = (*scope.expression).clone() {
         qualify_outputs_select(&mut select)?;
     }
     Ok(())

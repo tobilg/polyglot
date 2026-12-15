@@ -5167,13 +5167,15 @@ impl Parser {
                 // Cases:
                 // - ((SELECT 1)) -> Paren(Subquery(Select)) - inner was subquery of SELECT, wrap in Paren
                 // - ((SELECT 1) UNION (SELECT 2)) -> Subquery(Union) - recursive call handled set op, don't add Paren
-                // - ((SELECT 1) AS a UNION ALL ...) -> Union - we handled set op, need to add Paren
+                // - A set operation parsed at this level needs its own derived-table scope.
                 // - (((SELECT 1) UNION SELECT 2) ORDER BY x) -> Subquery with modifiers_inside=true
                 let had_modifiers = matches!(&result, Expression::Subquery(s) if s.order_by.is_some() || s.limit.is_some() || s.offset.is_some());
                 let result_is_subquery_of_set_op = matches!(&result, Expression::Subquery(s) if matches!(&s.this, Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_)));
                 if had_modifiers || result_is_subquery_of_set_op {
                     // Subquery with modifiers or Subquery(Union) - already has proper structure
                     result
+                } else if had_set_operation {
+                    self.maybe_wrap_in_subquery(result)
                 } else {
                     // All other cases need Paren wrapper to preserve outer parentheses
                     Expression::Paren(Box::new(Paren {
@@ -11699,12 +11701,13 @@ impl Parser {
             self.expect(TokenType::RParen)?;
         }
 
-        // DuckDB USING SAMPLE: method and optional seed can come in parens after size
-        // e.g., "10 PERCENT (bernoulli)" or "10% (system, 377)"
-        // DuckDB USING SAMPLE: method and optional seed can come in parens after size
-        // e.g., "10 PERCENT (bernoulli)" or "10% (system, 377)"
+        // DuckDB shares the size, method and optional seed syntax between
+        // USING SAMPLE and TABLESAMPLE, e.g. 10% (system, 377).
+        let duckdb_sample = is_using_sample
+            || (!use_sample_keyword
+                && self.config.dialect == Some(crate::dialects::DialectType::DuckDB));
         let (method, seed, use_seed_keyword, explicit_method) =
-            if is_using_sample && self.check(TokenType::LParen) {
+            if duckdb_sample && self.check(TokenType::LParen) {
                 self.skip(); // consume LParen
                              // Parse method name as identifier or keyword token
                              // BERNOULLI, SYSTEM, RESERVOIR can be tokenized as keywords, not identifiers
@@ -11749,13 +11752,13 @@ impl Parser {
                 (method, seed, use_seed_keyword, explicit_method)
             };
 
-        // For DuckDB USING SAMPLE: apply default methods
+        // Apply DuckDB's default sampling methods.
         // - bare number -> RESERVOIR, ROWS
         // - percent -> SYSTEM, PERCENT
-        let (method, unit_after_size) = if is_using_sample && !explicit_method {
+        let (method, unit_after_size) = if duckdb_sample && !explicit_method {
             // No explicit method - apply defaults
             (SampleMethod::Reservoir, false) // default: RESERVOIR with ROWS
-        } else if is_using_sample && unit_after_size && !method_before_size {
+        } else if duckdb_sample && unit_after_size && !method_before_size {
             // Unit was specified after size (e.g., "10 PERCENT") but no method before
             // Check if method was set in post-parens
             if matches!(method, SampleMethod::Percent) {
@@ -11795,6 +11798,12 @@ impl Parser {
     /// Parse table-level TABLESAMPLE/SAMPLE: TABLESAMPLE/SAMPLE METHOD(size [PERCENT|ROWS])
     /// e.g., TABLESAMPLE RESERVOIR(20%), SAMPLE BERNOULLI(10 PERCENT), SAMPLE ROW(0)
     fn parse_table_level_sample(&mut self) -> Result<Option<Sample>> {
+        if self.config.dialect == Some(crate::dialects::DialectType::DuckDB)
+            && self.check(TokenType::TableSample)
+            && self.check_next(TokenType::Number)
+        {
+            return self.parse_sample_clause();
+        }
         // Accept both TABLESAMPLE and SAMPLE (Snowflake supports both)
         let use_sample_keyword = if self.match_token(TokenType::Sample) {
             true

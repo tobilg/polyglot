@@ -64,7 +64,7 @@ pub fn pushdown_projections(
             .unwrap_or(0);
 
         // Check for DISTINCT - can't optimize if present
-        let has_distinct = if let Expression::Select(ref select) = scope.expression {
+        let has_distinct = if let Expression::Select(ref select) = *scope.expression {
             select.distinct || select.distinct_on.is_some()
         } else {
             false
@@ -82,7 +82,7 @@ pub fn pushdown_projections(
         process_set_operations(&scope, &parent_selections, &mut referenced_columns);
 
         // Handle SELECT statements
-        if let Expression::Select(ref select) = scope.expression {
+        if let Expression::Select(ref select) = *scope.expression {
             if remove_unused_selections {
                 // Note: actual removal would require mutable access to expression
                 // For now, we just track what would be removed
@@ -132,7 +132,7 @@ fn process_set_operations(
     parent_selections: &HashSet<String>,
     referenced_columns: &mut HashMap<u64, HashSet<String>>,
 ) {
-    match &scope.expression {
+    match &*scope.expression {
         Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_) => {
             // Propagate parent selections to both sides of set operation
             for child_scope in &scope.union_scopes {

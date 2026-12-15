@@ -92,6 +92,29 @@ fn normalize(sql: &str, dialect: DialectType) -> String {
 }
 
 #[test]
+fn duckdb_tablesample_accepts_bare_sizes() {
+    for (size, normalized) in [
+        ("10 PERCENT", "SYSTEM (10 PERCENT)"),
+        ("10%", "SYSTEM (10 PERCENT)"),
+        ("5", "RESERVOIR (5 ROWS)"),
+        ("5 ROWS", "RESERVOIR (5 ROWS)"),
+        (
+            "2.5% (bernoulli, 42)",
+            "BERNOULLI (2.5 PERCENT) REPEATABLE (42)",
+        ),
+    ] {
+        let sql = format!("SELECT a.k FROM s.a TABLESAMPLE {size} CROSS JOIN s.b");
+        assert_eq!(
+            normalize(&sql, DialectType::DuckDB),
+            format!("SELECT a.k FROM s.a TABLESAMPLE {normalized} CROSS JOIN s.b")
+        );
+    }
+    assert!(Dialect::get(DialectType::PostgreSQL)
+        .parse("SELECT * FROM t TABLESAMPLE 10 PERCENT")
+        .is_err());
+}
+
+#[test]
 fn duckdb_nearest_joins_preserve_metric_and_join_type() {
     // https://duckdb.org/docs/2.0/sql/query_syntax/from#nearest-joins
     for sql in [
