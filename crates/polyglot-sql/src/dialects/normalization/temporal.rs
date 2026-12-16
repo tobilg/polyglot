@@ -39,6 +39,7 @@ pub(super) enum Action {
     TimeToUnixConvert,
     TimeToStrConvert,
     StrToUnixConvert,
+    TruncateIsoWeekForTsql,
     DateTruncSwapArgs,
     TimestampTruncConvert,
     StrToDateConvert,
@@ -1971,8 +1972,16 @@ pub(super) fn rewrite(
                 }
             }
 
+            Action::TruncateIsoWeekForTsql => {
+                if let Expression::Function(mut f) = e {
+                    f.args[0] = Expression::identifier("ISO_WEEK");
+                    Ok(Expression::Function(f))
+                } else {
+                    Ok(e)
+                }
+            }
             Action::DateTruncSwapArgs => {
-                // DATE_TRUNC('unit', x) from Generic -> target-specific
+                // DATE_TRUNC('unit', x) -> target-specific
                 if let Expression::Function(f) = e {
                     if f.args.len() == 2 {
                         let unit_arg = f.args[0].clone();
@@ -3688,6 +3697,22 @@ fn spark_trunc_takes_unit(unit: &str) -> bool {
 pub(super) fn date_trunc_to_mysql(unit: &str, expr: &Expression) -> Result<Expression> {
     use crate::expressions::Function;
     match unit {
+        "HOUR" | "MINUTE" | "SECOND" => {
+            // DATE_FORMAT truncates without rounding. Return a datetime, not a string.
+            let format = match unit {
+                "HOUR" => "%Y-%m-%d %H:00:00",
+                "MINUTE" => "%Y-%m-%d %H:%i:00",
+                _ => "%Y-%m-%d %H:%i:%s",
+            };
+            let formatted = Expression::Function(Box::new(Function::new(
+                "DATE_FORMAT",
+                vec![expr.clone(), Expression::string(format)],
+            )));
+            Ok(Expression::Function(Box::new(Function::new(
+                "TIMESTAMP",
+                vec![formatted],
+            ))))
+        }
         "DAY" => {
             // DATE(x)
             Ok(Expression::Function(Box::new(Function::new(

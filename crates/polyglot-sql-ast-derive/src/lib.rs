@@ -40,6 +40,30 @@ pub fn deserialize_payloads_with(attribute: TokenStream, item: TokenStream) -> T
     quote!(#input).into()
 }
 
+/// Clone a recursive enum of single-field variants, checking the stack before
+/// entering each payload. The caller supplies the stack budget in its guard module.
+#[proc_macro_derive(StackSafeClone)]
+pub fn derive_stack_safe_clone(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let Data::Enum(data) = &input.data else {
+        return syn::Error::new_spanned(&input, "expected a newtype enum")
+            .to_compile_error()
+            .into();
+    };
+    let name = &input.ident;
+    let variants = data.variants.iter().map(|variant| &variant.ident);
+    quote! {
+        impl ::core::clone::Clone for #name {
+            fn clone(&self) -> Self {
+                crate::guard::with_clone_stack(|| match self {
+                    #(Self::#variants(value) => Self::#variants(::core::clone::Clone::clone(value)),)*
+                })
+            }
+        }
+    }
+    .into()
+}
+
 /// Older 0.14.x releases can resolve a newer derive crate through Cargo.
 /// Their private AstNode trait requires a generic mutable method.
 #[proc_macro_derive(AstNode, attributes(ast))]

@@ -18,6 +18,14 @@ const DEFAULT_MAX_PARSER_DEPTH: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_MAX_PARSER_DEPTH: usize = 1_024;
 
+/// A single AST copy can recurse through hundreds of payloads without
+/// re-entering the parser, generator, or optimizer stack guards.
+#[cfg(feature = "stacker")]
+#[inline]
+pub(crate) fn with_clone_stack<T>(operation: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(128 * 1024, 4 * 1024 * 1024, operation)
+}
+
 /// Keep recursive semantic passes and the AST clones/drops they perform on a
 /// sufficiently large native stack. Recursive entry points recheck the budget.
 #[cfg(feature = "semantic")]

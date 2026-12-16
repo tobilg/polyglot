@@ -976,20 +976,6 @@ impl MySQLDialect {
                 f.args,
             )))),
 
-            // DATE_TRUNC -> Complex transformation
-            // Typically uses DATE() or DATE_FORMAT() depending on unit
-            "DATE_TRUNC" if f.args.len() >= 2 => {
-                // Simplified: DATE_TRUNC('day', x) -> DATE(x)
-                // Full implementation would handle different units
-                let mut args = f.args;
-                let _unit = args.remove(0);
-                let date = args.remove(0);
-                Ok(Expression::Function(Box::new(Function::new(
-                    "DATE".to_string(),
-                    vec![date],
-                ))))
-            }
-
             // EXTRACT is native but syntax varies
 
             // COALESCE is native to MySQL (keep as-is for more than 2 args)
@@ -1333,6 +1319,59 @@ mod tests {
             .transpile(sql, DialectType::MySQL)
             .expect("Transpile failed");
         result[0].clone()
+    }
+
+    #[test]
+    fn date_trunc_preserves_calendar_and_time_units() {
+        for source in [
+            DialectType::PostgreSQL,
+            DialectType::DuckDB,
+            DialectType::Snowflake,
+            DialectType::Trino,
+            DialectType::Redshift,
+            DialectType::Databricks,
+        ] {
+            for (unit, expected) in [
+                (
+                    "week",
+                    "STR_TO_DATE(CONCAT(YEAR(x), ' ', WEEK(x, 1), ' 1'), '%Y %u %w')",
+                ),
+                (
+                    "month",
+                    "STR_TO_DATE(CONCAT(YEAR(x), ' ', MONTH(x), ' 1'), '%Y %c %e')",
+                ),
+                (
+                    "quarter",
+                    "STR_TO_DATE(CONCAT(YEAR(x), ' ', QUARTER(x) * 3 - 2, ' 1'), '%Y %c %e')",
+                ),
+                ("year", "STR_TO_DATE(CONCAT(YEAR(x), ' 1 1'), '%Y %c %e')"),
+                ("day", "DATE(x)"),
+                ("HOUR", "TIMESTAMP(DATE_FORMAT(x, '%Y-%m-%d %H:00:00'))"),
+                ("minute", "TIMESTAMP(DATE_FORMAT(x, '%Y-%m-%d %H:%i:00'))"),
+                ("second", "TIMESTAMP(DATE_FORMAT(x, '%Y-%m-%d %T'))"),
+            ] {
+                let sql = format!("SELECT DATE_TRUNC('{unit}', x) AS w FROM t");
+                let result = Dialect::get(source)
+                    .transpile(&sql, DialectType::MySQL)
+                    .unwrap();
+                assert_eq!(
+                    result[0],
+                    format!("SELECT {expected} AS w FROM t"),
+                    "{source:?}: {unit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn date_trunc_does_not_discard_unknown_units_or_time_zones() {
+        for sql in [
+            "SELECT DATE_TRUNC(part, x)",
+            "SELECT DATE_TRUNC('CENTURY', x)",
+            "SELECT DATE_TRUNC('day', x, 'UTC')",
+        ] {
+            assert_eq!(transpile_to_mysql(sql), sql);
+        }
     }
 
     #[test]

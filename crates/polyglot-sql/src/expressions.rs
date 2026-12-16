@@ -44,6 +44,8 @@ mod polyglot_sql_ast_derive {
     #[cfg(target_os = "wasi")]
     pub use ::polyglot_sql_ast_derive::deserialize_payloads_with;
     pub use ::polyglot_sql_ast_derive::SharedAstNode as AstNode;
+    #[cfg(feature = "stacker")]
+    pub use ::polyglot_sql_ast_derive::StackSafeClone;
 }
 
 /// Helper function for serde default value
@@ -100,7 +102,9 @@ where
     target_os = "wasi",
     polyglot_sql_ast_derive::deserialize_payloads_with("deserialize_expression_payload")
 )]
-#[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(polyglot_sql_ast_derive::AstNode, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "stacker", derive(polyglot_sql_ast_derive::StackSafeClone))]
+#[cfg_attr(not(feature = "stacker"), derive(Clone))]
 #[cfg_attr(feature = "bindings", derive(TS))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "bindings", ts(export))]

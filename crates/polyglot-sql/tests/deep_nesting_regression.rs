@@ -264,6 +264,40 @@ fn transpile_preserves_nested_ctes() {
     assert_eq!(generated, [sql]);
 }
 
+#[cfg(all(feature = "stacker", feature = "semantic"))]
+#[test]
+fn clone_scope_and_analysis_handle_deep_derived_tables_on_small_stack() {
+    use polyglot_sql::{analyze_query, build_scope, parse_one, AnalyzeQueryOptions};
+
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let dialect = DialectType::PostgreSQL;
+            let sql = format!(
+                "{}SELECT k FROM t{}",
+                "SELECT k FROM (".repeat(255),
+                ") AS q".repeat(255),
+            );
+            let tree = parse_one(&sql, dialect).unwrap();
+            let copy = tree.clone();
+            let scope = build_scope(&copy);
+            assert!(scope.sources.contains_key("q"));
+            let analysis = analyze_query(
+                &sql,
+                AnalyzeQueryOptions {
+                    dialect,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(analysis.projections[0].name.as_deref(), Some("k"));
+            assert_eq!(analysis.base_tables.len(), 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Transpile Hive to PostgreSQL on a 1 MiB thread. Hive sources run
 /// `move_ctes_to_top_level`, which must not overflow on deep input.
 /// Parsing these inputs on this stack also requires stack growth.

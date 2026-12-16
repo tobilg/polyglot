@@ -4627,6 +4627,27 @@ impl Generator {
         }
     }
 
+    /// Resolve a standalone output name once, within its own SELECT. A qualified
+    /// column or a name shared by multiple projections is not a unique alias.
+    fn select_alias_expression<'a>(
+        projections: &'a [Expression],
+        reference: &Expression,
+    ) -> Option<&'a Expression> {
+        let mut matches = projections.iter().filter(|projection| {
+            let name = match projection {
+                Expression::Alias(alias) => &alias.alias,
+                Expression::Column(column) => &column.name,
+                Expression::Identifier(identifier) => identifier,
+                _ => return false,
+            };
+            Self::expression_matches_identifier(reference, name)
+        });
+        let Expression::Alias(alias) = matches.next()? else {
+            return None;
+        };
+        matches.next().is_none().then_some(&alias.this)
+    }
+
     fn column_expression(identifier: Identifier) -> Expression {
         Expression::Column(Box::new(Column {
             name: identifier,
@@ -5879,6 +5900,22 @@ impl Generator {
                                 self.write(", ");
                             }
                         }
+                        // T-SQL cannot group by a SELECT alias. Keep native input
+                        // references and never substitute an aggregate or window here.
+                        let expr = if tsql_like
+                            && !matches!(
+                                self.config.source_dialect,
+                                None | Some(DialectType::TSQL | DialectType::Fabric)
+                            ) {
+                            Self::select_alias_expression(&select.expressions, expr)
+                                .filter(|value| {
+                                    !crate::traversal::contains_aggregate(value)
+                                        && !crate::traversal::contains_window_function(value)
+                                })
+                                .unwrap_or(expr)
+                        } else {
+                            expr
+                        };
                         self.generate_expression(expr)?;
                     }
 
@@ -5973,12 +6010,12 @@ impl Generator {
 
         // CLUSTER BY (Hive/Spark)
         if let Some(cluster_by) = &select.cluster_by {
-            self.write_order_clause("CLUSTER BY", &cluster_by.expressions)?;
+            self.write_order_clause("CLUSTER BY", &cluster_by.expressions, &[])?;
         }
 
         // SORT BY (Hive/Spark - comes before ORDER BY)
         if let Some(sort_by) = &select.sort_by {
-            self.write_order_clause("SORT BY", &sort_by.expressions)?;
+            self.write_order_clause("SORT BY", &sort_by.expressions, &[])?;
         }
 
         // ORDER BY (or ORDER SIBLINGS BY for Oracle hierarchical queries)
@@ -6004,7 +6041,12 @@ impl Generator {
             if self.config.dialect == Some(DialectType::Vertica) {
                 self.vertica_top_order(&order_by.expressions, &select.expressions)?;
             } else {
-                self.write_order_clause(keyword, &order_by.expressions)?;
+                let projections = if tsql_like {
+                    select.expressions.as_slice()
+                } else {
+                    &[]
+                };
+                self.write_order_clause(keyword, &order_by.expressions, projections)?;
             }
         }
 
@@ -28593,6 +28635,14 @@ impl Generator {
     }
 
     fn generate_ordered(&mut self, ordered: &Ordered) -> Result<()> {
+        self.generate_ordered_with_projections(ordered, &[])
+    }
+
+    fn generate_ordered_with_projections(
+        &mut self,
+        ordered: &Ordered,
+        projections: &[Expression],
+    ) -> Result<()> {
         let unsupported_null_ordering = ordered.nulls_first.is_some()
             && !self.config.null_ordering_supported
             && matches!(
@@ -28623,7 +28673,11 @@ impl Generator {
             } else {
                 self.write_keyword("CASE WHEN");
                 self.write_space();
-                self.generate_expression(&ordered.this)?;
+                // SQL Server permits the alias as a standalone sort key, but
+                // inside CASE it must refer to the underlying expression.
+                let value = Self::select_alias_expression(projections, &ordered.this)
+                    .unwrap_or(&ordered.this);
+                self.generate_expression(value)?;
                 self.write_space();
                 self.write_keyword("IS NULL THEN 1 ELSE 0 END");
                 if ordered.nulls_first == Some(true) {
@@ -31625,18 +31679,12 @@ impl Generator {
     fn write_formatted_comment(&mut self, comment: &str) {
         // Normalize all comments to block comment format /* ... */
         // This matches Python sqlglot behavior which always outputs block comments
-        let content = if comment.starts_with("/*") && comment.ends_with("*/") {
-            // Already block comment - extract inner content
-            // Preserve internal whitespace, but ensure at least one space padding
-            &comment[2..comment.len() - 2]
-        } else if comment.starts_with("--") {
-            // Line comment - extract content after --
-            // Preserve internal whitespace (e.g., "--       x" -> "/*       x */")
-            &comment[2..]
-        } else {
-            // Raw content (no delimiters)
-            comment
-        };
+        // Match delimiters sequentially so they cannot overlap in raw line-comment text (`/*/`).
+        let content = comment
+            .strip_prefix("/*")
+            .and_then(|inner| inner.strip_suffix("*/"))
+            .or_else(|| comment.strip_prefix("--"))
+            .unwrap_or(comment);
         // Skip empty comments (e.g., bare "--" with no content)
         if content.trim().is_empty() {
             return;
@@ -31770,7 +31818,12 @@ impl Generator {
     }
 
     /// Writes ORDER BY / SORT BY clause with Ordered expressions
-    fn write_order_clause(&mut self, keyword: &str, orderings: &[Ordered]) -> Result<()> {
+    fn write_order_clause(
+        &mut self,
+        keyword: &str,
+        orderings: &[Ordered],
+        projections: &[Expression],
+    ) -> Result<()> {
         if orderings.is_empty() {
             return Ok(());
         }
@@ -31787,7 +31840,7 @@ impl Generator {
                     self.write_newline();
                 }
                 self.write_indent();
-                self.generate_ordered(ordered)?;
+                self.generate_ordered_with_projections(ordered, projections)?;
             }
             self.indent_level -= 1;
         } else {
@@ -31798,7 +31851,7 @@ impl Generator {
                 if i > 0 {
                     self.write(", ");
                 }
-                self.generate_ordered(ordered)?;
+                self.generate_ordered_with_projections(ordered, projections)?;
             }
         }
         Ok(())
@@ -46400,7 +46453,7 @@ impl Generator {
             expression.nulls_first = None;
             order.push(expression);
         }
-        self.write_order_clause("ORDER BY", &order)
+        self.write_order_clause("ORDER BY", &order, &[])
     }
 
     fn generate_vertica_parameters(&mut self, parameters: &[VerticaParameter]) -> Result<()> {

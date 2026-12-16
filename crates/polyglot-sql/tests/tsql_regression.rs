@@ -878,12 +878,35 @@ fn postgres_date_trunc_fields_map_to_valid_tsql_datetrunc_dateparts() {
         ),
         (
             "SELECT date_trunc('week', ts) AS c FROM t",
-            "SELECT DATETRUNC(WEEK, ts) AS c FROM t",
+            "SELECT DATETRUNC(ISO_WEEK, ts) AS c FROM t",
         ),
     ];
 
     for (sql, expected) in cases {
         assert_eq!(pg_to_tsql(sql), expected, "failed for {sql}");
+    }
+}
+
+#[test]
+fn monday_week_truncation_is_independent_of_datefirst() {
+    for target in [DialectType::TSQL, DialectType::Fabric] {
+        for source in [
+            DialectType::PostgreSQL,
+            DialectType::DuckDB,
+            DialectType::Snowflake,
+            DialectType::Trino,
+            DialectType::Redshift,
+            DialectType::Databricks,
+        ] {
+            let sql = "SELECT DATE_TRUNC('Week', x) AS w FROM t";
+            assert_eq!(
+                transpile(sql, source, target).unwrap()[0],
+                "SELECT DATETRUNC(ISO_WEEK, x) AS w FROM t",
+                "{source:?} -> {target:?}"
+            );
+        }
+        let native = "SELECT DATETRUNC(WEEK, x) AS w FROM t";
+        assert_eq!(transpile(native, target, target).unwrap()[0], native);
     }
 }
 
@@ -1874,6 +1897,46 @@ fn postgres_inline_window_frame_is_stripped_for_tsql_ranking_function() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn tsql_select_aliases_in_grouping_and_null_ordering() {
+    for target in [DialectType::TSQL, DialectType::Fabric] {
+        for (sql, expected) in [
+            (
+                "SELECT DATE_TRUNC('week', p) AS w, COUNT(DISTINCT m) AS n FROM t GROUP BY w ORDER BY w LIMIT 100",
+                "SELECT TOP 100 DATETRUNC(ISO_WEEK, p) AS w, COUNT_BIG(DISTINCT m) AS n FROM t GROUP BY DATETRUNC(ISO_WEEK, p) ORDER BY CASE WHEN DATETRUNC(ISO_WEEK, p) IS NULL THEN 1 ELSE 0 END, w",
+            ),
+            (
+                "SELECT m + 1 AS w, COUNT(*) AS n FROM t GROUP BY w ORDER BY w",
+                "SELECT m + 1 AS w, COUNT_BIG(*) AS n FROM t GROUP BY m + 1 ORDER BY CASE WHEN m + 1 IS NULL THEN 1 ELSE 0 END, w",
+            ),
+            (
+                "SELECT m AS w FROM t ORDER BY w DESC",
+                "SELECT m AS w FROM t ORDER BY CASE WHEN m IS NULL THEN 1 ELSE 0 END DESC, w DESC",
+            ),
+            (
+                "SELECT m AS w FROM t ORDER BY w NULLS FIRST",
+                "SELECT m AS w FROM t ORDER BY w",
+            ),
+            (
+                "SELECT MAX(m) AS w FROM t GROUP BY t.w ORDER BY t.w",
+                "SELECT MAX(m) AS w FROM t GROUP BY t.w ORDER BY CASE WHEN t.w IS NULL THEN 1 ELSE 0 END, t.w",
+            ),
+            (
+                "SELECT a AS b, b AS a FROM t ORDER BY b",
+                "SELECT a AS b, b AS a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, b",
+            ),
+            (
+                "SELECT a AS w, b AS w FROM t GROUP BY w, a, b",
+                "SELECT a AS w, b AS w FROM t GROUP BY w, a, b",
+            ),
+        ] {
+            assert_eq!(transpile(sql, DialectType::PostgreSQL, target).unwrap()[0], expected, "{target:?}: {sql}");
+        }
+        let native = "SELECT m + 1 AS w FROM t GROUP BY m, w";
+        assert_eq!(transpile(native, target, target).unwrap()[0], native);
+    }
+}
+
+#[test]
 fn postgres_null_ordering_rewrites_for_tsql() {
     let cases = [
         (
@@ -2388,7 +2451,7 @@ fn postgres_scalar_boolean_values_map_to_tsql_case_values() {
         ),
         (
             "SELECT (l_quantity > 30) AS b, COUNT(*) AS c FROM tpch.lineitem WHERE l_orderkey < 1000 GROUP BY (l_quantity > 30) ORDER BY b",
-            "SELECT CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) AS b, COUNT_BIG(*) AS c FROM tpch.lineitem WHERE l_orderkey < 1000 GROUP BY CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) ORDER BY CASE WHEN b IS NULL THEN 1 ELSE 0 END, b",
+            "SELECT CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) AS b, COUNT_BIG(*) AS c FROM tpch.lineitem WHERE l_orderkey < 1000 GROUP BY CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) ORDER BY CASE WHEN CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) IS NULL THEN 1 ELSE 0 END, b",
         ),
         (
             "SELECT l_quantity FROM tpch.lineitem ORDER BY (l_quantity > 30)",

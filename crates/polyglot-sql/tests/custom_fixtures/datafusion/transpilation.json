@@ -450,14 +450,14 @@
     {
       "sql": "SELECT DATE_TRUNC('month', ts) FROM t",
       "write": {
-        "mysql": "SELECT DATE(ts) FROM t",
+        "mysql": "SELECT STR_TO_DATE(CONCAT(YEAR(ts), ' ', MONTH(ts), ' 1'), '%Y %c %e') FROM t",
         "tsql": "SELECT DATETRUNC(MONTH, ts) FROM t",
         "duckdb": "SELECT DATE_TRUNC('month', ts) FROM t",
         "postgresql": "SELECT DATE_TRUNC('month', ts) FROM t",
         "snowflake": "SELECT DATE_TRUNC('month', ts) FROM t",
         "spark": "SELECT DATE_TRUNC('month', ts) FROM t"
       },
-      "description": "DATE_TRUNC: MySQL→DATE, TSQL→DATETRUNC"
+      "description": "DATE_TRUNC preserves month precision in MySQL and T-SQL"
     },
     {
       "sql": "SELECT DATE_PART('year', ts) FROM t",

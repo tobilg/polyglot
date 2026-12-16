@@ -833,7 +833,7 @@ fn postgres_date_trunc_fields_map_to_valid_fabric_datetrunc_dateparts() {
         ),
         (
             "SELECT date_trunc('week', ts) AS c FROM t",
-            "SELECT DATETRUNC(WEEK, ts) AS c FROM t",
+            "SELECT DATETRUNC(ISO_WEEK, ts) AS c FROM t",
         ),
     ];
 
@@ -2140,7 +2140,7 @@ fn postgres_scalar_boolean_values_map_to_fabric_case_values() {
         ),
         (
             "SELECT (l_quantity > 30) AS b, COUNT(*) AS c FROM tpch.lineitem WHERE l_orderkey < 1000 GROUP BY (l_quantity > 30) ORDER BY b",
-            "SELECT CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) AS b, COUNT_BIG(*) AS c FROM tpch.lineitem WHERE l_orderkey < 1000 GROUP BY CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) ORDER BY CASE WHEN b IS NULL THEN 1 ELSE 0 END, b",
+            "SELECT CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) AS b, COUNT_BIG(*) AS c FROM tpch.lineitem WHERE l_orderkey < 1000 GROUP BY CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) ORDER BY CASE WHEN CAST(CASE WHEN (l_quantity > 30) THEN 1 WHEN NOT (l_quantity > 30) THEN 0 ELSE NULL END AS BIT) IS NULL THEN 1 ELSE 0 END, b",
         ),
         (
             "SELECT l_quantity FROM tpch.lineitem ORDER BY (l_quantity > 30)",

@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.10] - 2026-12-16
+
+### Fixed
+
+- SQL generation safely escapes line comments such as `--/*/` that previously
+  caused a panic.
+  ([#616](https://github.com/tobilg/polyglot/issues/616))
+- MySQL transpilation preserves the requested `DATE_TRUNC` precision for
+  year, quarter, month, week, day, hour, minute, and second.
+  ([#617](https://github.com/tobilg/polyglot/issues/617))
+- T-SQL and Fabric use `DATETRUNC(ISO_WEEK, x)` for Monday-based weeks,
+  preserving the week boundary regardless of the server's `DATEFIRST` setting.
+  ([#618](https://github.com/tobilg/polyglot/issues/618))
+- T-SQL and Fabric expand select-list aliases in `GROUP BY` and in the
+  `CASE` expressions generated for null ordering. Standalone `ORDER BY`
+  keys can still use the alias.
+  ([#619](https://github.com/tobilg/polyglot/issues/619))
+- Native Rust builds with the default `stacker` feature avoid stack overflows
+  when cloning deeply nested subqueries, including during `build_scope` and
+  `analyze_query`.
+  ([#620](https://github.com/tobilg/polyglot/issues/620))
+
 ## [0.14.9] - 2026-12-15
 
 ### Changed
@@ -2722,6 +2744,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.10]: https://github.com/tobilg/polyglot/compare/v0.14.9...v0.14.10
 [0.14.9]: https://github.com/tobilg/polyglot/compare/v0.14.8...v0.14.9
 [0.14.8]: https://github.com/tobilg/polyglot/compare/v0.14.7...v0.14.8
 [0.14.7]: https://github.com/tobilg/polyglot/compare/v0.14.6...v0.14.7

@@ -2191,11 +2191,23 @@ pub(super) fn normalize(
                             "ARRAY" if matches!(target, DialectType::Presto | DialectType::Trino | DialectType::Athena | DialectType::BigQuery | DialectType::DuckDB | DialectType::Snowflake | DialectType::ClickHouse | DialectType::StarRocks) => Action::Collections(collections::Action::ArraySyntaxConvert),
                             "TRUNC" if f.args.len() == 2 && matches!(&f.args[1], Expression::Literal(lit) if matches!(lit.as_ref(), Literal::String(_))) && matches!(target, DialectType::Presto | DialectType::Trino | DialectType::ClickHouse) => Action::Temporal(temporal::Action::TruncToDateTrunc),
                             "TRUNC" | "TRUNCATE" if f.args.len() <= 2 && !f.args.get(1).map_or(false, |a| matches!(a, Expression::Literal(lit) if matches!(lit.as_ref(), Literal::String(_)))) => Action::Scalar(scalar::Action::GenericFunctionNormalize),
-                            // DATE_TRUNC('unit', x) from Generic source -> arg swap for BigQuery/Doris/Spark/MySQL
+                            // WEEK in SQL Server follows DATEFIRST. These sources start weeks on
+                            // Monday (assuming Snowflake's default WEEK_START).
+                            "DATE_TRUNC" if !f.quoted && f.args.len() == 2
+                                && matches!(target, DialectType::TSQL | DialectType::Fabric)
+                                && matches!(source, DialectType::PostgreSQL | DialectType::Redshift
+                                    | DialectType::DuckDB | DialectType::Snowflake | DialectType::Trino
+                                    | DialectType::Presto | DialectType::Athena | DialectType::Spark
+                                    | DialectType::Databricks | DialectType::Generic)
+                                && matches!(temporal::get_unit_str_static(&f.args[0]).as_str(),
+                                    "WEEK" | "WEEKS" | "WK" | "WW" | "W") =>
+                                Action::Temporal(temporal::Action::TruncateIsoWeekForTsql),
+                            // MySQL needs unit-specific expressions for every unit-first source.
+                            "DATE_TRUNC" if f.args.len() == 2 && target == DialectType::MySQL => Action::Temporal(temporal::Action::DateTruncSwapArgs),
                             "DATE_TRUNC" if f.args.len() == 2
                                 && matches!(source, DialectType::Generic)
                                 && matches!(target, DialectType::BigQuery | DialectType::Doris | DialectType::StarRocks
-                                    | DialectType::Spark | DialectType::Databricks | DialectType::MySQL) => Action::Temporal(temporal::Action::DateTruncSwapArgs),
+                                    | DialectType::Spark | DialectType::Databricks) => Action::Temporal(temporal::Action::DateTruncSwapArgs),
                             // TIMESTAMP_TRUNC(x, UNIT) from Generic source -> convert to per-dialect
                             "TIMESTAMP_TRUNC" if f.args.len() >= 2
                                 && matches!(source, DialectType::Generic) => Action::Temporal(temporal::Action::TimestampTruncConvert),

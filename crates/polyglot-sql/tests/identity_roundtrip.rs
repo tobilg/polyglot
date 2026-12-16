@@ -1022,6 +1022,13 @@ mod comment_tests {
     use super::*;
 
     #[test]
+    fn overlapping_block_markers_in_line_comment() {
+        let sql = "SELECT 1 --/*/";
+        assert_eq!(roundtrip(sql), "SELECT 1 /* / * / */");
+        assert_roundtrip(sql);
+    }
+
+    #[test]
     fn test_inline_comments() {
         assert_roundtrip("SELECT CAST(x AS INT) /* comment */ FROM foo");
         assert_roundtrip("SELECT c /* c1 */ AS alias /* c2 */");
