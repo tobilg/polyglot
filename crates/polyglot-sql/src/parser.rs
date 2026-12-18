@@ -2256,6 +2256,30 @@ impl Parser {
         Ok(stmt)
     }
 
+    /// For a statement starting with `((`, check whether the first token after the
+    /// run of opening parentheses starts a query. Otherwise (e.g. `((x)) * 2`) the
+    /// statement is a parenthesized expression and must go through `parse_expression`.
+    fn nested_parens_start_query(&self) -> bool {
+        let mut offset = 1;
+        while self
+            .peek_nth(offset)
+            .is_some_and(|t| t.token_type == TokenType::LParen)
+        {
+            offset += 1;
+        }
+        let Some(token) = self.peek_nth(offset) else {
+            return false;
+        };
+        matches!(
+            token.token_type,
+            TokenType::Select
+                | TokenType::With
+                | TokenType::Pivot
+                | TokenType::Unpivot
+                | TokenType::From
+        ) || self.starts_parenthesized_explain(offset)
+    }
+
     fn parse_parenthesized_statement_or_expression(&mut self) -> Result<Expression> {
         let next_is_explain = self.starts_parenthesized_explain(1);
 
@@ -2288,7 +2312,7 @@ impl Parser {
             }));
             let result = self.parse_set_operation(subquery)?;
             self.parse_query_modifiers(result)
-        } else if self.check_next(TokenType::LParen) {
+        } else if self.check_next(TokenType::LParen) && self.nested_parens_start_query() {
             self.skip(); // consume (
             let inner = self.parse_statement()?;
             let result = self.parse_set_operation(inner)?;
