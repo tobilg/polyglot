@@ -89,6 +89,7 @@ impl DialectImpl for SQLiteDialect {
                     right: lower_right,
                     escape: op.escape,
                     quantifier: op.quantifier.clone(),
+                    prefix_not: op.prefix_not,
                     inferred_type: None,
                 })))
             }
@@ -340,6 +341,7 @@ impl SQLiteDialect {
                     right: pattern,
                     escape: Some(escape),
                     quantifier: None,
+                    prefix_not: false,
                     inferred_type: None,
                 })))
             }

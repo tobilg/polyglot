@@ -5190,6 +5190,10 @@ pub struct LikeOp {
     /// Quantifier: ANY, ALL, or SOME
     #[serde(default)]
     pub quantifier: Option<String>,
+    /// Keep a surrounding NOT before the whole predicate. Moving it to the
+    /// operator changes the meaning of quantified comparisons (ANY/ALL).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefix_not: bool,
     /// Inferred data type from type annotation
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ast(skip)]
@@ -5203,6 +5207,7 @@ impl LikeOp {
             right,
             escape: None,
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         }
     }
@@ -5213,6 +5218,7 @@ impl LikeOp {
             right,
             escape: Some(escape),
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         }
     }

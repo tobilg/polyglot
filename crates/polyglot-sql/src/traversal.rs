@@ -1457,6 +1457,7 @@ mod tests {
                 "!".to_string(),
             )))),
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         }));
         let nodes: Vec<_> = like.dfs().collect();

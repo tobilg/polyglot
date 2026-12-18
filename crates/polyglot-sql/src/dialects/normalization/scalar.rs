@@ -3115,6 +3115,7 @@ pub(super) fn rewrite(
                                 right: pattern,
                                 escape,
                                 quantifier: None,
+                                prefix_not: false,
                                 inferred_type: None,
                             })))
                         }
@@ -3132,6 +3133,7 @@ pub(super) fn rewrite(
                                 right: pattern,
                                 escape,
                                 quantifier: None,
+                                prefix_not: false,
                                 inferred_type: None,
                             })))
                         }

@@ -337,6 +337,7 @@ pub(super) fn rewrite(
                         right: f.pattern,
                         escape: f.escape,
                         quantifier: None,
+                        prefix_not: false,
                         inferred_type: None,
                     }));
                     if f.not {

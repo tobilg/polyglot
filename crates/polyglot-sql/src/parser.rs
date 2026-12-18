@@ -2011,8 +2011,7 @@ impl Parser {
                     let result = self.parse_set_operation(subquery)?;
                     // Check for ORDER BY, LIMIT, OFFSET after parenthesized subquery
                     self.parse_query_modifiers(result)
-                } else if self.check_next(TokenType::LParen) {
-                    // Nested parentheses - could be ((SELECT...)) or ((a, b))
+                } else if self.starts_nested_query() {
                     // For deeply nested queries like (((SELECT 1) UNION SELECT 1) UNION SELECT 1),
                     // recurse into parse_statement to handle the inner parenthesized query with set ops
                     self.skip(); // consume (
@@ -2256,6 +2255,28 @@ impl Parser {
         Ok(stmt)
     }
 
+    // A second '(' can also start a scalar expression like ((x)) * 2.
+    // Leave those parentheses to the expression parser so it sees trailing operators.
+    fn starts_nested_query(&self) -> bool {
+        if !self.check_next(TokenType::LParen) {
+            return false;
+        }
+        let mut offset = 2;
+        while let Some(token) = self.peek_nth(offset) {
+            match token.token_type {
+                TokenType::LParen => offset += 1,
+                TokenType::Select
+                | TokenType::With
+                | TokenType::Pivot
+                | TokenType::Unpivot
+                | TokenType::From
+                | TokenType::Values => return true,
+                _ => return self.starts_parenthesized_explain(offset),
+            }
+        }
+        false
+    }
+
     fn parse_parenthesized_statement_or_expression(&mut self) -> Result<Expression> {
         let next_is_explain = self.starts_parenthesized_explain(1);
 
@@ -2288,7 +2309,7 @@ impl Parser {
             }));
             let result = self.parse_set_operation(subquery)?;
             self.parse_query_modifiers(result)
-        } else if self.check_next(TokenType::LParen) {
+        } else if self.starts_nested_query() {
             self.skip(); // consume (
             let inner = self.parse_statement()?;
             let result = self.parse_set_operation(inner)?;
@@ -32119,30 +32140,19 @@ impl Parser {
 
     #[inline(never)]
     fn parse_not_prefixes(&mut self) -> Result<Expression> {
-        let mut starts = Vec::new();
+        let mut count = 0;
         while self.check(TokenType::Not) {
-            let _scope = self.enter_parser_depth(starts.len() + 1)?;
-            starts.push(self.current);
+            count += 1;
+            let _scope = self.enter_parser_depth(count)?;
             self.skip();
         }
-        let _scope = self.enter_parser_depth(starts.len())?;
+        let _scope = self.enter_parser_depth(count)?;
         let mut expr = self.parse_comparison()?;
-        for raw_start in starts.into_iter().rev() {
-            let preserve_typed_not_like = matches!(
-                self.config.dialect,
-                Some(crate::dialects::DialectType::TSQL)
-                    | Some(crate::dialects::DialectType::Fabric)
-                    | Some(crate::dialects::DialectType::ClickHouse)
-            );
-            if matches!(expr, Expression::Like(_) | Expression::ILike(_))
-                && !preserve_typed_not_like
-            {
-                expr = Expression::Raw(Raw {
-                    sql: self.tokens_to_sql(raw_start, self.current),
-                });
-            } else {
-                expr = Expression::Not(Box::new(UnaryOp::new(expr)));
-            }
+        if let Expression::Like(op) | Expression::ILike(op) = &mut expr {
+            op.prefix_not = true;
+        }
+        for _ in 0..count {
+            expr = Expression::Not(Box::new(UnaryOp::new(expr)));
         }
         Ok(expr)
     }
@@ -32593,6 +32603,7 @@ impl Parser {
                     right,
                     escape,
                     quantifier,
+                    prefix_not: false,
                     inferred_type: None,
                 }))
             } else if self.match_token(TokenType::ILike) {
@@ -32617,6 +32628,7 @@ impl Parser {
                     right,
                     escape,
                     quantifier,
+                    prefix_not: false,
                     inferred_type: None,
                 }))
             } else if self.check_identifier("SIMILAR") && self.check_next(TokenType::To) {
@@ -32688,6 +32700,7 @@ impl Parser {
                     right,
                     escape,
                     quantifier: None,
+                    prefix_not: false,
                     inferred_type: None,
                 }));
                 Expression::Not(Box::new(UnaryOp::new(like_expr)))
@@ -32704,6 +32717,7 @@ impl Parser {
                     right,
                     escape,
                     quantifier: None,
+                    prefix_not: false,
                     inferred_type: None,
                 }));
                 Expression::Not(Box::new(UnaryOp::new(ilike_expr)))
@@ -33025,6 +33039,7 @@ impl Parser {
                         right,
                         escape,
                         quantifier,
+                        prefix_not: false,
                         inferred_type: None,
                     }));
                     Expression::Not(Box::new(UnaryOp::new(like_expr)))
@@ -33049,6 +33064,7 @@ impl Parser {
                         right,
                         escape,
                         quantifier,
+                        prefix_not: false,
                         inferred_type: None,
                     }));
                     Expression::Not(Box::new(UnaryOp::new(ilike_expr)))
@@ -36629,6 +36645,7 @@ impl Parser {
                             right: pattern,
                             escape: None,
                             quantifier: None,
+                            prefix_not: false,
                             inferred_type: None,
                         }))
                     } else {
@@ -63323,6 +63340,7 @@ impl Parser {
                 right,
                 escape,
                 quantifier: None,
+                prefix_not: false,
                 inferred_type: None,
             }));
             this = if negate {
@@ -63348,6 +63366,7 @@ impl Parser {
                 right,
                 escape,
                 quantifier: None,
+                prefix_not: false,
                 inferred_type: None,
             }));
             this = if negate {
@@ -65191,6 +65210,7 @@ impl Parser {
             right: pattern,
             escape: None,
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         };
         let expr = if is_ilike {
@@ -70021,6 +70041,55 @@ mod tests {
         let select = result[0].as_select().unwrap();
         // Should parse as 1 + (2 * 3) due to precedence
         assert!(matches!(select.expressions[0], Expression::Add(_)));
+    }
+
+    #[test]
+    fn test_leading_nested_parentheses_in_expressions() {
+        use crate::DialectType;
+
+        for dialect in [
+            DialectType::Generic,
+            DialectType::PostgreSQL,
+            DialectType::Snowflake,
+            DialectType::BigQuery,
+            DialectType::DuckDB,
+        ] {
+            for (sql, depth) in [
+                ("((x)) * 2", 2),
+                ("((SUM(a))) * 2", 2),
+                ("(((x))) * 2", 3),
+                ("((x) + 1) * 2", 1),
+            ] {
+                let expr = crate::parse_one(sql, dialect)
+                    .unwrap_or_else(|e| panic!("{dialect:?}: {sql}: {e}"));
+                let Expression::Mul(mul) = expr else {
+                    panic!("{dialect:?}: expected multiplication for {sql}");
+                };
+                let mut left = &mul.left;
+                for _ in 0..depth {
+                    let Expression::Paren(paren) = left else {
+                        panic!("{dialect:?}: missing parentheses in {sql}");
+                    };
+                    left = &paren.this;
+                }
+                assert_eq!(mul.right, Expression::number(2));
+            }
+        }
+    }
+
+    #[test]
+    fn test_leading_nested_parentheses_in_queries() {
+        let parse = |sql| crate::parse_one(sql, crate::DialectType::Generic).unwrap();
+        assert!(matches!(parse("((SELECT 1))"), Expression::Subquery(q)
+            if matches!(q.this, Expression::Subquery(_))));
+        assert!(
+            matches!(parse("(((SELECT 1))) LIMIT 1"), Expression::Subquery(q)
+            if q.limit.is_some())
+        );
+        assert!(
+            matches!(parse("((SELECT 1) UNION (SELECT 2))"), Expression::Subquery(q)
+            if matches!(q.this, Expression::Union(_)))
+        );
     }
 
     #[test]

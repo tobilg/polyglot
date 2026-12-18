@@ -3902,6 +3902,7 @@ pub fn no_ilike_sql(expr: Expression) -> Result<Expression> {
                 right: lower_right,
                 escape: ilike.escape,
                 quantifier: ilike.quantifier,
+                prefix_not: ilike.prefix_not,
                 inferred_type: None,
             })))
         }
@@ -6177,6 +6178,7 @@ pub fn expand_like_any(expr: Expression) -> Result<Expression> {
                     right: val,
                     escape: op.escape.clone(),
                     quantifier: None,
+                    prefix_not: false,
                     inferred_type: None,
                 }))
             } else {
@@ -6185,6 +6187,7 @@ pub fn expand_like_any(expr: Expression) -> Result<Expression> {
                     right: val,
                     escape: op.escape.clone(),
                     quantifier: None,
+                    prefix_not: false,
                     inferred_type: None,
                 }))
             };
@@ -6943,6 +6946,7 @@ mod tests {
             right: Expression::Literal(Box::new(Literal::String("%test%".to_string()))),
             escape: None,
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         }));
 

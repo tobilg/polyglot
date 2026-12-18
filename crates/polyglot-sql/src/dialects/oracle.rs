@@ -101,6 +101,7 @@ impl DialectImpl for OracleDialect {
                     right: lower_right,
                     escape: op.escape,
                     quantifier: op.quantifier,
+                    prefix_not: op.prefix_not,
                     inferred_type: None,
                 })))
             }

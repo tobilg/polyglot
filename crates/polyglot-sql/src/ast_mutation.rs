@@ -81,6 +81,7 @@ pub(crate) fn binary(kind: BinaryKind, left: Expression, right: Expression) -> E
             right: operation.right,
             escape: None,
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         })),
         BinaryKind::ILike => Expression::ILike(Box::new(LikeOp {
@@ -88,6 +89,7 @@ pub(crate) fn binary(kind: BinaryKind, left: Expression, right: Expression) -> E
             right: operation.right,
             escape: None,
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         })),
         BinaryKind::RLike => Expression::RegexpLike(Box::new(RegexpFunc {

@@ -708,6 +708,73 @@ fn transform_recursive_rewrites_nested_cast_data_types() {
 }
 
 #[test]
+fn prefix_not_like_keeps_columns_visible_to_rewrites() {
+    for dialect in [
+        DialectType::PostgreSQL,
+        DialectType::Redshift,
+        DialectType::Snowflake,
+        DialectType::Databricks,
+        DialectType::DuckDB,
+    ] {
+        for sql in [
+            "NOT t.a LIKE '%x%'",
+            "NOT t.a ILIKE '%x%'",
+            "CASE WHEN NOT t.a ILIKE '%x%' THEN 1 END",
+        ] {
+            let expr = parse_one_dialect(sql, dialect);
+            assert!(
+                !expr.contains(|e| matches!(e, Expression::Raw(_))),
+                "{dialect}: {sql}"
+            );
+            let Some(Expression::Not(not)) = expr.find(|e| matches!(e, Expression::Not(_))) else {
+                panic!("{dialect}: missing NOT in {sql}");
+            };
+            if sql.contains("ILIKE") {
+                assert!(matches!(not.this, Expression::ILike(_)));
+            } else {
+                assert!(matches!(not.this, Expression::Like(_)));
+            }
+            let rewritten = transform_recursive(expr, &|node| match node {
+                Expression::Column(mut column) => {
+                    column.table.as_mut().unwrap().name = "src".to_string();
+                    Ok(Expression::Column(column))
+                }
+                other => Ok(other),
+            })
+            .unwrap();
+            assert_eq!(
+                generate_with_dialect(&rewritten, dialect),
+                sql.replace("t.a", "src.a")
+            );
+        }
+    }
+}
+
+#[test]
+fn prefix_not_like_preserves_negation_scope() {
+    let dialect = DialectType::PostgreSQL;
+    for sql in [
+        "NOT a LIKE ALL (b)",
+        "a NOT LIKE ALL (b)",
+        "NOT a ILIKE ANY(b)",
+        "a NOT ILIKE ANY(b)",
+        "NOT NOT a LIKE 'x' ESCAPE '!' AND b",
+        "NOT (a ILIKE 'x')",
+    ] {
+        let expr = parse_one_dialect(sql, dialect);
+        assert!(!expr.contains(|e| matches!(e, Expression::Raw(_))));
+        assert_eq!(generate_with_dialect(&expr, dialect), sql);
+    }
+    let sql = polyglot_sql::transpile(
+        "SELECT NOT a ILIKE ANY ('x', 'y')",
+        DialectType::Snowflake,
+        DialectType::DuckDB,
+    )
+    .unwrap();
+    assert_eq!(sql, ["SELECT NOT (a ILIKE 'x' OR a ILIKE 'y')"]);
+}
+
+#[test]
 fn transform_recursive_visits_generated_child_metadata() {
     let expression = Expression::Like(Box::new(LikeOp {
         left: Expression::column("name"),
@@ -716,6 +783,7 @@ fn transform_recursive_visits_generated_child_metadata() {
             "!".to_string(),
         )))),
         quantifier: None,
+        prefix_not: false,
         inferred_type: None,
     }));
 

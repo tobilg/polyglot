@@ -80,6 +80,7 @@ impl DialectImpl for PrestoDialect {
                     right: lower_right,
                     escape: op.escape,
                     quantifier: op.quantifier.clone(),
+                    prefix_not: op.prefix_not,
                     inferred_type: None,
                 })))
             }

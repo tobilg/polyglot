@@ -27474,14 +27474,21 @@ impl Generator {
     }
 
     fn generate_like_op_inner(&mut self, op: &LikeOp, operator: &str, negated: bool) -> Result<()> {
+        // Keep the source spelling on round trips. Across dialects, use the
+        // target's normal spelling unless NOT scopes over a quantifier.
+        let preserve_prefix = op.prefix_not
+            && (op.quantifier.is_some()
+                || self.config.source_dialect.is_none()
+                || self.config.source_dialect == self.config.dialect);
         if negated
-            && matches!(
-                self.config.dialect,
-                Some(DialectType::ClickHouse)
-                    | Some(DialectType::DataFusion)
-                    | Some(DialectType::TSQL)
-                    | Some(DialectType::Fabric)
-            )
+            && (preserve_prefix
+                || matches!(
+                    self.config.dialect,
+                    Some(DialectType::ClickHouse)
+                        | Some(DialectType::DataFusion)
+                        | Some(DialectType::TSQL)
+                        | Some(DialectType::Fabric)
+                ))
         {
             self.write_keyword("NOT");
             self.write_space();
@@ -27718,6 +27725,8 @@ impl Generator {
         // Function-like AST nodes such as MOD and DIV can render as infix
         // operators. Preserve their grouping under a symbolic unary operator.
         let needs_parens = Self::is_low_precedence_json_arrow(self.config.dialect, &op.this)
+            // A quantified LIKE can expand into a conjunction or disjunction.
+            || (operator == "NOT" && matches!(op.this, Expression::And(_) | Expression::Or(_)))
             || (matches!(operator, "-" | "~")
                 && Self::infix_operator(self.config.dialect, &op.this).is_some());
         if needs_parens {

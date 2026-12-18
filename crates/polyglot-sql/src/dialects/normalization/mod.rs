@@ -4013,6 +4013,7 @@ pub(super) fn normalize(
                                 right: lower_right,
                                 escape: like.escape,
                                 quantifier: like.quantifier,
+                                prefix_not: like.prefix_not,
                                 inferred_type: None,
                             })));
                         }

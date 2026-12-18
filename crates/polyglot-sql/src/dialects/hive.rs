@@ -127,6 +127,7 @@ impl DialectImpl for HiveDialect {
                     right: lower_right,
                     escape: op.escape,
                     quantifier: op.quantifier,
+                    prefix_not: op.prefix_not,
                     inferred_type: None,
                 })))
             }

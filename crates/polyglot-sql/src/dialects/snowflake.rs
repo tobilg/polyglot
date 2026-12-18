@@ -2455,6 +2455,7 @@ impl SnowflakeDialect {
                     right,
                     escape,
                     quantifier: None,
+                    prefix_not: false,
                     inferred_type: None,
                 })))
             }
@@ -2470,6 +2471,7 @@ impl SnowflakeDialect {
                     right,
                     escape,
                     quantifier: None,
+                    prefix_not: false,
                     inferred_type: None,
                 })))
             }
