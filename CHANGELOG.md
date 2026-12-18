@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.11] - 2026-12-18
+
+### Changed
+
+- Rust code that constructs `LikeOp` with a struct literal must now set
+  `prefix_not`. Use `false` for the previous behavior. Existing serialized
+  expressions without this field still deserialize.
+  ([#624](https://github.com/tobilg/polyglot/issues/624))
+
+### Fixed
+
+- Standalone expressions such as `((x)) * 2` and `((SUM(a))) * 2` now
+  parse correctly. Nested queries and set operations retain their grouping.
+  ([#623](https://github.com/tobilg/polyglot/issues/623))
+- Predicates such as `NOT t.a LIKE 'x%'` and `NOT t.a ILIKE '%x%'` now
+  expose their columns to AST traversal and rewrites, including inside
+  `CASE` expressions. SQL generation preserves the scope of `NOT` with
+  `ANY` and `ALL`.
+  ([#624](https://github.com/tobilg/polyglot/issues/624))
+
 ## [0.14.10] - 2026-12-16
 
 ### Fixed
@@ -2744,6 +2764,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.11]: https://github.com/tobilg/polyglot/compare/v0.14.10...v0.14.11
 [0.14.10]: https://github.com/tobilg/polyglot/compare/v0.14.9...v0.14.10
 [0.14.9]: https://github.com/tobilg/polyglot/compare/v0.14.8...v0.14.9
 [0.14.8]: https://github.com/tobilg/polyglot/compare/v0.14.7...v0.14.8
