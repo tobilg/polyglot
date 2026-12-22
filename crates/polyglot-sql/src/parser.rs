@@ -24856,7 +24856,11 @@ impl Parser {
         ) && matches!(
             self.peek().token_type,
             TokenType::Order | TokenType::Limit | TokenType::Offset
-        ) {
+        )
+        // False means VALUES is a table source: a trailing ORDER BY, LIMIT or OFFSET
+        // then belongs to the enclosing query.
+        && parse_set_operations
+        {
             let order_by = if self.match_keywords(&[TokenType::Order, TokenType::By]) {
                 Some(self.parse_order_by()?)
             } else {
