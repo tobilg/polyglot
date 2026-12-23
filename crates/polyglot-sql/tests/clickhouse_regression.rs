@@ -619,3 +619,100 @@ fn explain_table_override_preserves_all_clauses_and_output_format() {
     assert_eq!(output.matches("TTL").count(), 1, "{output}");
     assert_clickhouse_normalized_roundtrip(sql);
 }
+
+#[test]
+fn query_parameter_name_may_be_a_reserved_word() {
+    // https://clickhouse.com/docs/sql-reference/syntax#defining-and-using-query-parameters
+    // The name is any bare word, so `{from:DateTime}` is a parameter, not a map.
+    let sql = "SELECT {select:UInt8}, {order:Array(String)} FROM t \
+               WHERE ts >= {from:DateTime} AND ts < {to:DateTime} \
+               GROUP BY {group:Identifier} LIMIT {limit:UInt32}";
+    let ast = parse(sql, DialectType::ClickHouse).unwrap();
+    let params: Vec<(String, String)> = ast[0]
+        .dfs()
+        .filter_map(|node| match node {
+            polyglot_sql::Expression::Parameter(p) => Some((
+                p.name.clone().unwrap_or_default(),
+                p.expression.clone().unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        params,
+        [
+            ("select", "UInt8"),
+            ("order", "Array(String)"),
+            ("from", "DateTime"),
+            ("to", "DateTime"),
+            ("group", "Identifier"),
+            ("limit", "UInt32"),
+        ]
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+    );
+    assert_clickhouse_normalized_roundtrip(sql);
+
+    // A literal key still starts a map literal, even when its text starts
+    // with a letter once decoded.
+    for sql in [
+        "SELECT {'from': 1, 'to': 2}",
+        "SELECT {x'ab': 1}",
+        "SELECT {b'01': 1}",
+        "SELECT {N'abc': 1}",
+        "SELECT {e'abc': 1}",
+        "SELECT {$$from$$: 1}",
+        "SELECT {$tag$from$tag$: 1}",
+        "SELECT {0xAB: 1}",
+    ] {
+        let map = normalize_clickhouse(sql);
+        assert!(map.starts_with("SELECT map("), "{sql} -> {map}");
+    }
+
+    // Other tokens that are not words are not names either.
+    for sql in [
+        "SELECT {/*+from*/:UInt8}",
+        "SELECT {?:UInt8}",
+        "SELECT {1:UInt8}",
+    ] {
+        let Ok(ast) = parse(sql, DialectType::ClickHouse) else {
+            continue;
+        };
+        assert!(
+            !ast[0].dfs().any(|node| matches!(
+                node,
+                polyglot_sql::Expression::Parameter(p)
+                    if p.style == polyglot_sql::expressions::ParameterStyle::Brace
+            )),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn query_parameter_name_may_be_a_reserved_word_in_pre_tokenized_input() {
+    use polyglot_sql::parser::{Parser, ParserConfig};
+    // Parser::with_config has no source text, so the name must be read from
+    // the tokens alone.
+    let dialect = Dialect::get(DialectType::ClickHouse);
+    for (sql, is_parameter) in [
+        ("SELECT {from:UInt8}", true),
+        ("SELECT {select:UInt8}", true),
+        ("SELECT {'from': 1}", false),
+        ("SELECT {x'ab': 1}", false),
+        ("SELECT {$$from$$: 1}", false),
+        ("SELECT {0xAB: 1}", false),
+    ] {
+        let mut parser = Parser::with_config(
+            dialect.tokenize(sql).unwrap(),
+            ParserConfig {
+                dialect: Some(DialectType::ClickHouse),
+                ..Default::default()
+            },
+        );
+        let ast = parser.parse().unwrap();
+        let found = ast[0]
+            .dfs()
+            .any(|node| matches!(node, polyglot_sql::Expression::Parameter(_)));
+        assert_eq!(found, is_parameter, "{sql}");
+    }
+}

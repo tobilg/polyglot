@@ -62170,6 +62170,36 @@ impl Parser {
         Ok(None)
     }
 
+    /// Check if the current token is a reserved word used as a ClickHouse query
+    /// parameter name. ClickHouse takes any bare word as the name:
+    /// `{from:DateTime}`, `{limit:UInt32}`. Only word and keyword tokens can be
+    /// a name: a literal key, as in the map `{'from': 1}`, `{x'ab': 1}` or
+    /// `{$$from$$: 1}`, is not, nor is a hint or a placeholder.
+    fn is_clickhouse_reserved_parameter_name(&self) -> bool {
+        if self.is_at_end() || !self.check_next(TokenType::Colon) {
+            return false;
+        }
+        let token_type = self.peek().token_type;
+        let is_word_token = token_type.is_keyword()
+            || matches!(
+                token_type,
+                TokenType::Var
+                    | TokenType::Identifier
+                    | TokenType::Both
+                    | TokenType::Leading
+                    | TokenType::Trailing
+                    | TokenType::Using
+            );
+        if !is_word_token {
+            return false;
+        }
+        let mut chars = self.peek_text().chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
     /// Parse ClickHouse query parameter syntax: {name: Type}
     fn parse_clickhouse_braced_parameter(&mut self) -> Result<Option<Expression>> {
         if !matches!(
@@ -62185,7 +62215,10 @@ impl Parser {
         let start = self.current;
         self.skip(); // consume {
 
-        if !(self.is_identifier_token() || self.is_safe_keyword_as_identifier()) {
+        if !(self.is_identifier_token()
+            || self.is_safe_keyword_as_identifier()
+            || self.is_clickhouse_reserved_parameter_name())
+        {
             self.current = start;
             return Ok(None);
         }
