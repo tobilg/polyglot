@@ -3,7 +3,7 @@
 use super::scalar::{expression_numeric_kind, NumericKind};
 use super::*;
 use crate::expressions::{
-    Annotated, BinaryFunc, DateTimeField, DateTruncFunc, ParameterStyle, RoundFunc,
+    Annotated, BinaryFunc, CountFunc, DateTimeField, DateTruncFunc, Over, ParameterStyle, RoundFunc,
 };
 
 fn bigquery_conversion_error(feature: impl Into<String>) -> crate::error::Error {
@@ -343,14 +343,134 @@ fn unresolved_division(target: DialectType) -> crate::error::Error {
     )
 }
 
+/// DuckDB `/` is floating-point division (`7 / 2` = 3.5), but DataFusion's
+/// truncates integers. Outside `//`, cast the dividend of a source `/` to
+/// DOUBLE when both operands are visibly integers. Any other operand is left
+/// as written: a DOUBLE cast of a DECIMAL or FLOAT value would change its
+/// precision, and its type cannot be seen here.
+///
+/// Known limit: column types are not resolved, so a division of integer
+/// columns (`a / b`) still truncates on DataFusion.
+fn make_datafusion_division_floating(b: &mut BinaryOp) {
+    if is_visibly_integer(&b.left) && is_visibly_integer(&b.right) {
+        b.left = as_double(std::mem::replace(&mut b.left, Expression::number(0)));
+    }
+}
+
+/// An expression DuckDB types as an integer and DataFusion computes the same
+/// way, because its value cannot depend on another translated expression:
+/// integer literals and integer casts of those; COUNT(*), COUNT(column) and
+/// COUNT(DISTINCT column) without FILTER; ROW_NUMBER(), RANK(), DENSE_RANK()
+/// and NTILE(<integer literal>) or window COUNT over a window that only
+/// partitions and orders by columns; and `+ - * %` over those, through
+/// parentheses and unary minus.
+///
+/// Anything else keeps upstream output. Its DataFusion translation can return
+/// a different value, which integer truncation used to hide: an integer cast
+/// of a fractional value (DuckDB rounds, DataFusion truncates), COUNT of a
+/// row, LENGTH of a list, EXTRACT of interval microseconds, or any of these
+/// inside a COUNT argument, a FILTER or an NTILE bucket count.
+fn is_visibly_integer(expr: &Expression) -> bool {
+    match expr {
+        Expression::Paren(p) => is_visibly_integer(&p.this),
+        Expression::Neg(n) => is_visibly_integer(&n.this),
+        Expression::Add(b) | Expression::Sub(b) | Expression::Mul(b) | Expression::Mod(b) => {
+            is_visibly_integer(&b.left) && is_visibly_integer(&b.right)
+        }
+        Expression::Literal(_) => is_integer_literal(expr),
+        Expression::Cast(c) | Expression::TryCast(c) | Expression::SafeCast(c) => {
+            is_integer_type(&c.to) && is_visibly_integer(&c.this)
+        }
+        Expression::Count(count) => is_plain_count(count),
+        Expression::WindowFunction(w) => {
+            w.keep.is_none()
+                && is_plain_window(&w.over)
+                && match &w.this {
+                    Expression::Count(count) => is_plain_count(count),
+                    Expression::RowNumber(_) => true,
+                    Expression::Rank(r) => r.order_by.is_none() && r.args.is_empty(),
+                    Expression::DenseRank(r) => r.args.is_empty(),
+                    Expression::NTile(n) => {
+                        n.order_by.is_none()
+                            && n.num_buckets.as_ref().is_some_and(is_integer_literal)
+                    }
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn is_integer_literal(expr: &Expression) -> bool {
+    match expr {
+        Expression::Literal(literal) => match literal.as_ref() {
+            Literal::Number(n) => n.bytes().all(|c| c.is_ascii_digit()),
+            Literal::HexNumber(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// COUNT(*), or COUNT of a bare column with or without DISTINCT, and no FILTER.
+fn is_plain_count(count: &CountFunc) -> bool {
+    if count.filter.is_some() || count.ignore_nulls.is_some() {
+        return false;
+    }
+    match &count.this {
+        None => count.star,
+        Some(arg) => !count.star && matches!(arg, Expression::Column(_)),
+    }
+}
+
+/// A window that only partitions and orders by bare columns, with no frame.
+fn is_plain_window(over: &Over) -> bool {
+    over.window_name.is_none()
+        && over.frame.is_none()
+        && over
+            .partition_by
+            .iter()
+            .all(|e| matches!(e, Expression::Column(_)))
+        && over
+            .order_by
+            .iter()
+            .all(|o| o.with_fill.is_none() && matches!(o.this, Expression::Column(_)))
+}
+
+fn is_integer_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::TinyInt { .. }
+        | DataType::SmallInt { .. }
+        | DataType::Int { .. }
+        | DataType::BigInt { .. }
+        | DataType::Int128
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::UInt128 => true,
+        DataType::Custom { name } => matches!(
+            name.to_ascii_uppercase().as_str(),
+            "INT1" | "INT2" | "INT4" | "INT8" | "SHORT" | "LONG" | "SIGNED" | "HUGEINT"
+        ),
+        _ => false,
+    }
+}
+
 fn prepare_datafusion_division(expr: Expression) -> Result<Expression> {
-    // Stop the outer traversal at each outermost IntDiv. Rewrite that complete
-    // subtree once, bottom-up, including casts, functions, CASE and subqueries.
-    // Replacement nodes are not revisited, so a generated Div cannot be
-    // mistaken for a source `/`, even across nested integer divisions.
+    // Make source `/` floating outside `//`. Stop the outer traversal at each
+    // outermost IntDiv and rewrite that complete subtree once, bottom-up,
+    // including casts, functions, CASE and subqueries. Replacement nodes are
+    // not revisited, so a generated Div cannot be mistaken for a source `/`,
+    // even across nested integer divisions.
     crate::traversal::transform_with_dispatch(
         expr,
-        &Ok,
+        &|mut expr| {
+            if let Expression::Div(b) = &mut expr {
+                make_datafusion_division_floating(b);
+            }
+            Ok(expr)
+        },
         &|expr| !matches!(expr, Expression::IntDiv(_)),
         &|expr, _| {
             crate::traversal::transform_all(expr, &|mut expr| {

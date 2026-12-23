@@ -439,26 +439,138 @@ fn duckdb_datafusion_rejects_ambiguous_division_in_both_modes() {
 }
 
 #[test]
-fn duckdb_datafusion_division_rewrites_are_scoped_to_int_div() {
-    assert_eq!(
-        transpile(
-            "SELECT 7 / 2, (7 / 2) // 2",
-            DialectType::DuckDB,
-            DialectType::DataFusion
-        )
-        .unwrap(),
-        ["SELECT 7 / 2, (CAST(7 AS DOUBLE) / 2) / nullif(2, 0)"],
-    );
-    // Both divisions retain their original syntax in the source dialect.
-    assert_eq!(
-        transpile(
-            "SELECT ABS(7 / NULLIF(2, 0)) // 2",
-            DialectType::DuckDB,
-            DialectType::DuckDB
-        )
-        .unwrap(),
-        ["SELECT ABS(7 / NULLIF(2, 0)) // 2"],
-    );
+fn duckdb_datafusion_integer_source_division_is_floating() {
+    // DuckDB `/` is floating-point division (`7 / 2` = 3.5), but DataFusion's
+    // `/` truncates integers. Outside `//`, a division whose operands are both
+    // visibly integers gets a DOUBLE dividend; the division lowered from `//`
+    // keeps integer semantics.
+    for (sql, expected) in [
+        (
+            "SELECT 7 / 2, -7 / (2 + 1), (7 / 2) // 2, 7 // 2",
+            "SELECT CAST(7 AS DOUBLE) / 2, CAST(-7 AS DOUBLE) / (2 + 1), (CAST(7 AS DOUBLE) / 2) / nullif(2, 0), 7 / nullif(2, 0)",
+        ),
+        (
+            "SELECT CAST(7 AS BIGINT) / 2, 7::INT8 / CAST(CAST(2 AS INT) AS UBIGINT), (COUNT(DISTINCT a) - 1) / 2 FROM t",
+            "SELECT CAST(CAST(7 AS BIGINT) AS DOUBLE) / 2, CAST(CAST(7 AS BIGINT) AS DOUBLE) / CAST(CAST(2 AS INT) AS UBIGINT), CAST((count(DISTINCT a) - 1) AS DOUBLE) / 2 FROM t",
+        ),
+        (
+            "SELECT COUNT(a) / COUNT(*), (COUNT(*) + 1) % 4 / 2 FROM t",
+            "SELECT CAST(count(a) AS DOUBLE) / count(*), CAST((count(*) + 1) % 4 AS DOUBLE) / 2 FROM t",
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER () / 2 FROM t",
+            "SELECT CAST(ROW_NUMBER() OVER () AS DOUBLE) / 2 FROM t",
+        ),
+        (
+            "SELECT RANK() OVER (PARTITION BY t.a ORDER BY b DESC NULLS LAST) / 2, NTILE(4) OVER (ORDER BY a) / 2, COUNT(t.a) OVER (PARTITION BY b) / 2 FROM t",
+            "SELECT CAST(RANK() OVER (PARTITION BY t.a ORDER BY b DESC NULLS LAST) AS DOUBLE) / 2, CAST(NTILE(4) OVER (ORDER BY a) AS DOUBLE) / 2, CAST(count(t.a) OVER (PARTITION BY b) AS DOUBLE) / 2 FROM t",
+        ),
+        (
+            "SELECT list_transform([1, 2, 3], x -> 7 / 2)",
+            "SELECT transform([1, 2, 3], x -> CAST(7 AS DOUBLE) / 2)",
+        ),
+        (
+            // Integer-cast rounding stays scoped to `//` operands.
+            "SELECT CAST(5 / 2 AS INTEGER), CAST(5 / 2 AS INTEGER) // 2",
+            "SELECT CAST(CAST(5 AS DOUBLE) / 2 AS INT), CAST(ROUND(CAST(5 AS DOUBLE) / 2, 0) AS INT) / nullif(2, 0)",
+        ),
+    ] {
+        for options in [TranspileOptions::default(), TranspileOptions::strict()] {
+            let out = transpile_with_by_name(sql, "duckdb", "datafusion", &options)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(out, [expected], "{sql}");
+        }
+    }
+}
+
+#[test]
+fn duckdb_datafusion_division_of_unseen_types_is_unchanged() {
+    // An operand whose type is not visibly integer keeps upstream's output: a
+    // DOUBLE cast of a DECIMAL or FLOAT value changes results, e.g. DuckDB's
+    // CAST(SUM(0.3) / SUM(0.1) AS INTEGER) is 3, but 2 through DOUBLE.
+    // Known limit: integer columns (`a / b`) still truncate on DataFusion.
+    for (sql, expected) in [
+        (
+            "SELECT a / b, SUM(a) / COUNT(*), MIN(a) / 2, COALESCE(a, 1) / 2, NULLIF(7, 0) / 2, (SELECT 7) / 2 FROM t",
+            "SELECT a / b, sum(a) / count(*), min(a) / 2, coalesce(a, 1) / 2, nullif(7, 0) / 2, (SELECT 7) / 2 FROM t",
+        ),
+        (
+            "SELECT 7.5 / 2, 7 / 2.0, 7 / 1e0, CAST(7 AS FLOAT) / 2, CAST(7 AS DECIMAL(10, 1)) / 2",
+            "SELECT 7.5 / 2, 7 / 2.0, 7 / 1e0, CAST(7 AS REAL) / 2, CAST(7 AS DECIMAL(10, 1)) / 2",
+        ),
+        (
+            "SELECT CAST(CAST(0.3 AS DECIMAL(10,1)) / CAST(0.1 AS DECIMAL(10,1)) AS INTEGER) AS v",
+            "SELECT CAST(CAST(0.3 AS DECIMAL(10, 1)) / CAST(0.1 AS DECIMAL(10, 1)) AS INT) AS v",
+        ),
+        (
+            "SELECT CAST(SUM(CAST(0.3 AS DECIMAL(10,1))) / SUM(CAST(0.1 AS DECIMAL(10,1))) AS INTEGER) AS v",
+            "SELECT CAST(sum(CAST(0.3 AS DECIMAL(10, 1))) / sum(CAST(0.1 AS DECIMAL(10, 1))) AS INT) AS v",
+        ),
+        (
+            "SELECT CAST(a / b AS INTEGER) AS v FROM (VALUES (CAST(0.3 AS DECIMAL(10,1)), CAST(0.1 AS DECIMAL(10,1)))) t(a,b)",
+            "SELECT CAST(a / b AS INT) AS v FROM (VALUES (CAST(0.3 AS DECIMAL(10, 1)), CAST(0.1 AS DECIMAL(10, 1)))) AS t(a, b)",
+        ),
+        (
+            "SELECT COALESCE((NULL), CAST(1 AS FLOAT)) / COALESCE((NULL), CAST(3 AS FLOAT)), MIN(CAST(1 AS FLOAT)) / MAX(CAST(3 AS FLOAT)), NULLIF(CAST(1 AS FLOAT), 0) / 3",
+            "SELECT coalesce((NULL), CAST(1 AS REAL)) / coalesce((NULL), CAST(3 AS REAL)), min(CAST(1 AS REAL)) / max(CAST(3 AS REAL)), nullif(CAST(1 AS REAL), 0) / 3",
+        ),
+        (
+            "SELECT a / b FROM (VALUES (CAST(1 AS FLOAT), CAST(3 AS FLOAT))) t(a,b)",
+            "SELECT a / b FROM (VALUES (CAST(1 AS FLOAT), CAST(3 AS FLOAT))) AS t(a, b)",
+        ),
+        (
+            // DuckDB keeps interval microseconds (4123456); DataFusion gives
+            // 4000000, a difference integer division used to hide.
+            "SELECT (EXTRACT(MICROSECONDS FROM INTERVAL '1 year 2 months 3 days 4.123456 seconds') - 4123456) / 1000000, (DATE_PART('microseconds', INTERVAL '4.123456 seconds') - 4123456) / 1000000, strlen(s) / 2 FROM t",
+            "SELECT (EXTRACT(MICROSECONDS FROM INTERVAL '1 year 2 months 3 days 4.123456 seconds') - 4123456) / 1000000, (EXTRACT(MICROSECONDS FROM INTERVAL '4.123456 seconds') - 4123456) / 1000000, strlen(s) / 2 FROM t",
+        ),
+        (
+            // DuckDB rounds an integer cast of a fractional value; DataFusion
+            // truncates. Casts of columns and strings are not visibly integer.
+            "SELECT (CAST(1.7 AS INTEGER) - 2) / 3, (TRY_CAST(1.7 AS INTEGER) - 2) / 3, (1.7::INTEGER - 2) / 3, CAST(a AS BIGINT) / 2, CAST('7' AS INTEGER) / 2 FROM t",
+            "SELECT (CAST(1.7 AS INT) - 2) / 3, (TRY_CAST(1.7 AS INT) - 2) / 3, (CAST(1.7 AS INT) - 2) / 3, CAST(a AS BIGINT) / 2, CAST('7' AS INT) / 2 FROM t",
+        ),
+        (
+            // DuckDB counts a row whose fields are NULL; DataFusion does not.
+            "SELECT (COUNT((a, b)) - 1) / 2, (COUNT(DISTINCT (a, b)) - 1) / 2, (COUNT((a, b)) OVER () - 1) / 2, (COUNT(ROW(a, b)) - 1) / 2 FROM t",
+            "SELECT (count(a, b) - 1) / 2, (count(DISTINCT CASE WHEN a IS NULL THEN NULL WHEN b IS NULL THEN NULL ELSE (a, b) END) - 1) / 2, (count(a, b) OVER () - 1) / 2, (count(row(a, b)) - 1) / 2 FROM t",
+        ),
+        (
+            // A translated sub-expression inside a COUNT argument, a FILTER, an
+            // NTILE bucket count or a window frame can change the value.
+            "SELECT COUNT(NULLIF(CAST(1.7 AS INTEGER), 2)) / 2, COUNT(DISTINCT NULLIF(CAST(1.7 AS INTEGER), 2)) / 2, COUNT(*) FILTER (WHERE CAST(1.7 AS INTEGER) <> 2) / 2, COUNT(NULLIF(CAST(1.7 AS INTEGER), 2)) OVER () / 2, NTILE(CAST(1.7 AS INTEGER)) OVER (ORDER BY a) / 2, COUNT(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) / 2 FROM t",
+            "SELECT count(nullif(CAST(1.7 AS INT), 2)) / 2, count(DISTINCT nullif(CAST(1.7 AS INT), 2)) / 2, count(*) FILTER(WHERE CAST(1.7 AS INT) <> 2) / 2, count(nullif(CAST(1.7 AS INT), 2)) OVER () / 2, NTILE(CAST(1.7 AS INT)) OVER (ORDER BY a) / 2, count(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) / 2 FROM t",
+        ),
+        (
+            "SELECT v FROM (SELECT (CAST(NTILE(CAST(1.7 AS INTEGER)) OVER (ORDER BY a) AS BIGINT)-2)/100 AS v,a FROM (VALUES (1),(2)) t(a)) q WHERE a=2",
+            "SELECT v FROM (SELECT (CAST(NTILE(CAST(1.7 AS INT)) OVER (ORDER BY a) AS BIGINT) - 2) / 100 AS v, a FROM (VALUES (1), (2)) AS t(a)) AS q WHERE a = 2",
+        ),
+        (
+            // DuckDB LENGTH(list) counts elements; DataFusion measures the text.
+            "SELECT LENGTH([]) / 3, LENGTH(l) / 3 FROM t",
+            "SELECT LENGTH([]) / 3, LENGTH(l) / 3 FROM t",
+        ),
+        (
+            "SELECT INTERVAL '1' DAY / 2, '7' / 2",
+            "SELECT INTERVAL '1' DAY / 2, '7' / 2",
+        ),
+    ] {
+        for options in [TranspileOptions::default(), TranspileOptions::strict()] {
+            let out = transpile_with_by_name(sql, "duckdb", "datafusion", &options)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(out, [expected], "{sql}");
+        }
+    }
+    // Divisions retain their original syntax in the source dialect.
+    for sql in [
+        "SELECT ABS(7 / NULLIF(2, 0)) // 2",
+        "SELECT 7 / 2, CAST(0.3 AS DECIMAL(10, 1)) / CAST(0.1 AS DECIMAL(10, 1))",
+    ] {
+        assert_eq!(
+            transpile(sql, DialectType::DuckDB, DialectType::DuckDB).unwrap(),
+            [sql],
+        );
+    }
 }
 
 #[test]
