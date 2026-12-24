@@ -1428,6 +1428,7 @@ impl Expression {
             Expression::Subquery(s) => s.inferred_type.as_ref(),
             Expression::Alias(a) => a.inferred_type.as_ref(),
             Expression::Unnest(u) => u.inferred_type.as_ref(),
+            Expression::DateTrunc(f) | Expression::TimestampTrunc(f) => f.inferred_type.as_ref(),
             Expression::IfFunc(f) => f.inferred_type.as_ref(),
             Expression::Nvl2(f) => f.inferred_type.as_ref(),
             Expression::Count(f) => f.inferred_type.as_ref(),
@@ -1662,6 +1663,7 @@ impl Expression {
             Expression::Subquery(s) => s.inferred_type = Some(dt),
             Expression::Alias(a) => a.inferred_type = Some(dt),
             Expression::Unnest(u) => u.inferred_type = Some(dt),
+            Expression::DateTrunc(f) | Expression::TimestampTrunc(f) => f.inferred_type = Some(dt),
             Expression::IfFunc(f) => f.inferred_type = Some(dt),
             Expression::Nvl2(f) => f.inferred_type = Some(dt),
             Expression::Count(f) => f.inferred_type = Some(dt),
@@ -7472,6 +7474,39 @@ pub struct DateDiffFunc {
 pub struct DateTruncFunc {
     pub this: Expression,
     pub unit: DateTimeField,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<Expression>,
+    /// Source spelling distinguishes BigQuery DATETIME_TRUNC and TIMESTAMP_TRUNC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ast(skip)]
+    pub inferred_type: Option<DataType>,
+    /// Retain the spelling of the granularity for round trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_unit: Option<String>,
+}
+
+impl DateTruncFunc {
+    pub fn new(this: Expression, unit: DateTimeField) -> Self {
+        Self {
+            this,
+            unit,
+            zone: None,
+            original_name: None,
+            original_unit: None,
+            inferred_type: None,
+        }
+    }
+
+    pub(crate) fn unit_sql(&self) -> String {
+        if let Some(unit) = &self.original_unit {
+            if DateTimeField::from_name(unit) == self.unit {
+                return unit.clone();
+            }
+        }
+        self.unit.name().to_ascii_uppercase()
+    }
 }
 
 /// EXTRACT function
@@ -7507,6 +7542,60 @@ pub enum DateTimeField {
     Time,
     /// Custom datetime field for dialect-specific or arbitrary fields
     Custom(String),
+}
+
+impl DateTimeField {
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name.to_ascii_uppercase().as_str() {
+            "YEAR" => DateTimeField::Year,
+            "MONTH" => DateTimeField::Month,
+            "DAY" => DateTimeField::Day,
+            "HOUR" => DateTimeField::Hour,
+            "MINUTE" => DateTimeField::Minute,
+            "SECOND" => DateTimeField::Second,
+            "MILLISECOND" => DateTimeField::Millisecond,
+            "MICROSECOND" => DateTimeField::Microsecond,
+            "DOW" | "DAYOFWEEK" => DateTimeField::DayOfWeek,
+            "DOY" | "DAYOFYEAR" => DateTimeField::DayOfYear,
+            "WEEK" => DateTimeField::Week,
+            "QUARTER" => DateTimeField::Quarter,
+            "EPOCH" => DateTimeField::Epoch,
+            "TIMEZONE" => DateTimeField::Timezone,
+            "TIMEZONE_HOUR" => DateTimeField::TimezoneHour,
+            "TIMEZONE_MINUTE" => DateTimeField::TimezoneMinute,
+            "DATE" => DateTimeField::Date,
+            "TIME" => DateTimeField::Time,
+            // Allow arbitrary field names for dialect-specific functionality
+            _ => DateTimeField::Custom(name.to_string()),
+        }
+    }
+
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Year => "year".to_string(),
+            Self::Month => "month".to_string(),
+            Self::Day => "day".to_string(),
+            Self::Hour => "hour".to_string(),
+            Self::Minute => "minute".to_string(),
+            Self::Second => "second".to_string(),
+            Self::Millisecond => "millisecond".to_string(),
+            Self::Microsecond => "microsecond".to_string(),
+            Self::DayOfWeek => "day_of_week".to_string(),
+            Self::DayOfYear => "day_of_year".to_string(),
+            Self::Week => "week".to_string(),
+            Self::WeekWithModifier(modifier) => {
+                format!("week({modifier})")
+            }
+            Self::Quarter => "quarter".to_string(),
+            Self::Epoch => "epoch".to_string(),
+            Self::Timezone => "timezone".to_string(),
+            Self::TimezoneHour => "timezone_hour".to_string(),
+            Self::TimezoneMinute => "timezone_minute".to_string(),
+            Self::Date => "date".to_string(),
+            Self::Time => "time".to_string(),
+            Self::Custom(name) => name.clone(),
+        }
+    }
 }
 
 /// TO_DATE function

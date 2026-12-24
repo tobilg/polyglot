@@ -496,7 +496,7 @@ impl SQLiteDialect {
                 let unit = args.remove(0);
                 let expr = args.remove(0);
                 if let Some(unit) = Self::datetime_field_from_expr(&unit) {
-                    Self::transform_date_trunc(DateTruncFunc { this: expr, unit })
+                    Self::transform_date_trunc(DateTruncFunc::new(expr, unit))
                 } else {
                     Ok(Self::function("DATE_TRUNC", vec![unit, expr]))
                 }

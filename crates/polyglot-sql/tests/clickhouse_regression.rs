@@ -26,6 +26,77 @@ fn assert_clickhouse_normalized_roundtrip(sql: &str) {
 }
 
 #[test]
+fn clickhouse_query_parameter_names_can_be_keywords() {
+    use polyglot_sql::{expressions::ParameterStyle, Expression};
+
+    let sql = "SELECT {select:UInt8} FROM t WHERE ts > {from:DateTime} AND ts < {to:DateTime}";
+    let parsed = parse(sql, DialectType::ClickHouse).unwrap();
+    let Expression::Select(select) = &parsed[0] else {
+        panic!("expected SELECT")
+    };
+    assert!(matches!(&select.expressions[0], Expression::Parameter(p)
+        if p.style == ParameterStyle::Brace && p.name.as_deref() == Some("select")
+        && p.expression.as_deref() == Some("UInt8")));
+    assert_eq!(
+        normalize_clickhouse(sql),
+        "SELECT {select: UInt8} FROM t WHERE ts > {from: DateTime} AND ts < {to: DateTime}"
+    );
+    assert_eq!(
+        normalize_clickhouse("SELECT * FROM {where:Identifier}"),
+        "SELECT * FROM {where: Identifier}"
+    );
+    assert_eq!(
+        normalize_clickhouse("SELECT {'from': 1}"),
+        "SELECT map('from', 1)"
+    );
+    assert_eq!(
+        normalize_clickhouse("SELECT {from: 1}"),
+        "SELECT map(from, 1)"
+    );
+}
+
+#[test]
+fn clickhouse_parameter_names_and_map_keys_work_with_or_without_source_text() {
+    use polyglot_sql::expressions::ParameterStyle;
+    use polyglot_sql::parser::{Parser, ParserConfig};
+    use polyglot_sql::Expression;
+
+    let dialect = Dialect::get(DialectType::ClickHouse);
+    let params = "SELECT {both:UInt8}, {leading:UInt8}, {trailing:UInt8}, {using:UInt8}, {select:UInt8} FROM t WHERE ts >= {from:DateTime}";
+    let maps = "SELECT {'from': 1}, {x'ab': 1}, {b'01': 1}, {N'abc': 1}, {e'abc': 1}, {$$from$$: 1}, {$tag$from$tag$: 1}, {0xAB: 1}";
+    for sql in [params, maps, "SELECT {?:UInt8}, {1:UInt8}"] {
+        let mut parser = Parser::with_config(
+            dialect.tokenize(sql).unwrap(),
+            ParserConfig {
+                dialect: Some(DialectType::ClickHouse),
+                ..Default::default()
+            },
+        );
+        for ast in [dialect.parse(sql).unwrap(), parser.parse().unwrap()] {
+            let names: Vec<_> = ast[0]
+                .dfs()
+                .filter_map(|node| match node {
+                    Expression::Parameter(p) if p.style == ParameterStyle::Brace => {
+                        p.name.as_deref()
+                    }
+                    _ => None,
+                })
+                .collect();
+            if sql == params {
+                assert_eq!(
+                    names,
+                    ["both", "leading", "trailing", "using", "select", "from"]
+                );
+            } else {
+                assert!(names.is_empty(), "{sql}");
+            }
+        }
+        assert_clickhouse_normalized_roundtrip(sql);
+    }
+    assert_eq!(normalize_clickhouse(maps).matches("map(").count(), 8);
+}
+
+#[test]
 fn clickhouse_regex_extract_accepts_expression_arguments() {
     // https://clickhouse.com/docs/sql-reference/functions/string-search-functions#extract
     for sql in [

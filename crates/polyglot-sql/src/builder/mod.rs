@@ -1246,6 +1246,50 @@ pub struct SelectBuilder {
     select: Select,
 }
 
+macro_rules! order_by_and_limit {
+    () => {
+        /// Set the ORDER BY clause with the given sort expressions.
+        ///
+        /// Expressions that are not already wrapped with [`.asc()`](Expr::asc) or
+        /// [`.desc()`](Expr::desc) default to ascending order. String values are
+        /// interpreted as column names via [`IntoExpr`].
+        pub fn order_by<I, E>(self, expressions: I) -> Self
+        where
+            I: IntoIterator<Item = E>,
+            E: IntoExpr,
+        {
+            self.order_by_with_options(expressions, ClauseOptions::default())
+        }
+
+        /// Add or replace ordering expressions according to `options.append`.
+        pub fn order_by_with_options<I, E>(self, expressions: I, options: ClauseOptions) -> Self
+        where
+            I: IntoIterator<Item = E>,
+            E: IntoExpr,
+        {
+            let values = expressions
+                .into_iter()
+                .map(|expression| engine::ordered(expression.into_expr().0))
+                .collect();
+            self.edit(|expression| {
+                engine::apply_order_by(expression, values, options.append)
+                    .expect("builder accepts ORDER BY clauses")
+            })
+        }
+
+        /// Set the LIMIT clause to restrict the statement to `count` rows.
+        pub fn limit(self, count: usize) -> Self {
+            self.edit(|expression| {
+                engine::apply_limit(
+                    expression,
+                    Expression::Literal(Box::new(Literal::Number(count.to_string()))),
+                )
+                .expect("builder accepts LIMIT clauses")
+            })
+        }
+    };
+}
+
 impl SelectBuilder {
     fn new() -> Self {
         SelectBuilder {
@@ -1395,34 +1439,7 @@ impl SelectBuilder {
         })
     }
 
-    /// Set the ORDER BY clause with the given sort expressions.
-    ///
-    /// Expressions that are not already wrapped with [`.asc()`](Expr::asc) or
-    /// [`.desc()`](Expr::desc) default to ascending order. String values are
-    /// interpreted as column names via [`IntoExpr`].
-    pub fn order_by<I, E>(self, expressions: I) -> Self
-    where
-        I: IntoIterator<Item = E>,
-        E: IntoExpr,
-    {
-        self.order_by_with_options(expressions, ClauseOptions::default())
-    }
-
-    /// Add or replace ordering expressions according to `options.append`.
-    pub fn order_by_with_options<I, E>(self, expressions: I, options: ClauseOptions) -> Self
-    where
-        I: IntoIterator<Item = E>,
-        E: IntoExpr,
-    {
-        let values = expressions
-            .into_iter()
-            .map(|expression| engine::ordered(expression.into_expr().0))
-            .collect();
-        self.edit(|expression| {
-            engine::apply_order_by(expression, values, options.append)
-                .expect("select builder accepts ORDER BY clauses")
-        })
-    }
+    order_by_and_limit!();
 
     /// Set the SORT BY clause with the given sort expressions.
     ///
@@ -1451,17 +1468,6 @@ impl SelectBuilder {
         self.edit(|expression| {
             engine::apply_sort_by(expression, values, options.append)
                 .expect("select builder accepts SORT BY clauses")
-        })
-    }
-
-    /// Set the LIMIT clause to restrict the result set to `count` rows.
-    pub fn limit(self, count: usize) -> Self {
-        self.edit(|expression| {
-            engine::apply_limit(
-                expression,
-                Expression::Literal(Box::new(Literal::Number(count.to_string()))),
-            )
-            .expect("select builder accepts LIMIT clauses")
         })
     }
 
@@ -1688,28 +1694,36 @@ impl SelectBuilder {
 
 /// Fluent builder for constructing `DELETE FROM` statements.
 ///
-/// Created by the [`delete()`] entry-point function. Supports an optional `.where_()`
-/// predicate.
+/// Created by [`delete()`]. Supports `.where_()` and, for single-table MySQL
+/// deletes, `.order_by()` and `.limit()`.
 pub struct DeleteBuilder {
     delete: Delete,
 }
 
 impl DeleteBuilder {
+    fn edit(mut self, edit: impl FnOnce(&mut Expression)) -> Self {
+        let mut expression = Expression::Delete(Box::new(self.delete));
+        edit(&mut expression);
+        self.delete = match expression {
+            Expression::Delete(delete) => *delete,
+            _ => unreachable!("delete builder engine changed the expression kind"),
+        };
+        self
+    }
+
+    order_by_and_limit!();
+
     /// Add a predicate to the WHERE clause, combining repeated calls with `AND`.
     pub fn where_(self, condition: Expr) -> Self {
         self.where_with_options(condition, ClauseOptions::default())
     }
 
     /// Add or replace the WHERE clause according to `options.append`.
-    pub fn where_with_options(mut self, condition: Expr, options: ClauseOptions) -> Self {
-        let mut expression = Expression::Delete(Box::new(self.delete));
-        engine::apply_where(&mut expression, condition.0, options.append)
-            .expect("delete builder accepts WHERE clauses");
-        self.delete = match expression {
-            Expression::Delete(delete) => *delete,
-            _ => unreachable!("delete builder engine changed the expression kind"),
-        };
-        self
+    pub fn where_with_options(self, condition: Expr, options: ClauseOptions) -> Self {
+        self.edit(|expression| {
+            engine::apply_where(expression, condition.0, options.append)
+                .expect("delete builder accepts WHERE clauses")
+        })
     }
 
     /// Consume this builder and produce the final [`Expression::Delete`] AST node.
@@ -1808,6 +1822,7 @@ impl InsertBuilder {
 /// Created by the [`update()`] entry-point function. Supports column assignments via
 /// [`.set()`](UpdateBuilder::set), an optional WHERE predicate, and an optional
 /// FROM clause for PostgreSQL/Snowflake-style multi-table updates.
+/// Use `.order_by()` and `.limit()` for single-table MySQL updates.
 pub struct UpdateBuilder {
     update: Update,
 }
@@ -1842,16 +1857,14 @@ impl UpdateBuilder {
     }
 
     /// Add or replace the WHERE clause according to `options.append`.
-    pub fn where_with_options(mut self, condition: Expr, options: ClauseOptions) -> Self {
-        let mut expression = Expression::Update(Box::new(self.update));
-        engine::apply_where(&mut expression, condition.0, options.append)
-            .expect("update builder accepts WHERE clauses");
-        self.update = match expression {
-            Expression::Update(update) => *update,
-            _ => unreachable!("update builder engine changed the expression kind"),
-        };
-        self
+    pub fn where_with_options(self, condition: Expr, options: ClauseOptions) -> Self {
+        self.edit(|expression| {
+            engine::apply_where(expression, condition.0, options.append)
+                .expect("update builder accepts WHERE clauses")
+        })
     }
+
+    order_by_and_limit!();
 
     /// Set the FROM clause for PostgreSQL/Snowflake-style `UPDATE ... FROM ...` syntax.
     ///
@@ -2732,6 +2745,33 @@ mod tests {
     fn test_delete() {
         let sql = delete("users").where_(col("id").eq(lit(1))).to_sql();
         assert_eq!(sql, "DELETE FROM users WHERE id = 1");
+    }
+
+    #[test]
+    fn test_ordered_limited_writes() {
+        let sql = update("jobs")
+            .set("attempt_count", col("attempt_count").add(lit(1)))
+            .where_(col("claimed_at").is_null())
+            .order_by(["available_at", "created_at"])
+            .order_by([col("id").desc()])
+            .limit(10)
+            .to_sql();
+        assert_eq!(
+            sql,
+            "UPDATE jobs SET attempt_count = attempt_count + 1 WHERE claimed_at IS NULL ORDER BY available_at, created_at, id DESC LIMIT 10"
+        );
+
+        let sql = delete("jobs")
+            .where_(col("done").eq(lit(1)))
+            .order_by(["id"])
+            .order_by_with_options(["created_at"], ClauseOptions { append: false })
+            .limit(10)
+            .limit(2)
+            .to_sql();
+        assert_eq!(
+            sql,
+            "DELETE FROM jobs WHERE done = 1 ORDER BY created_at LIMIT 2"
+        );
     }
 
     #[test]

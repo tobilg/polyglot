@@ -1384,20 +1384,24 @@ fn transform_function_fact_for_node(
             scope,
             dialect,
         )),
-        Expression::DateTrunc(function) => Some(transform_function_from_parts(
-            "DATE_TRUNC",
-            vec![datetime_field_name(&function.unit)],
-            vec![&function.this],
-            scope,
-            dialect,
-        )),
-        Expression::TimestampTrunc(function) => Some(transform_function_from_parts(
-            "TIMESTAMP_TRUNC",
-            vec![datetime_field_name(&function.unit)],
-            vec![&function.this],
-            scope,
-            dialect,
-        )),
+        Expression::DateTrunc(f) | Expression::TimestampTrunc(f) => {
+            let name = f.original_name.as_deref().unwrap_or(
+                if matches!(expression, Expression::DateTrunc(_)) {
+                    "DATE_TRUNC"
+                } else {
+                    "TIMESTAMP_TRUNC"
+                },
+            );
+            let mut literals = vec![f.unit.name()];
+            let mut args = vec![&f.this];
+            if let Some(zone) = &f.zone {
+                literals.extend(literal_argument(zone, dialect));
+                args.push(zone);
+            }
+            Some(transform_function_from_parts(
+                name, literals, args, scope, dialect,
+            ))
+        }
         Expression::TimeTrunc(function) => {
             let mut args = vec![function.this.as_ref()];
             if let Some(zone) = function.zone.as_deref() {
@@ -1413,7 +1417,7 @@ fn transform_function_fact_for_node(
         }
         Expression::Extract(function) => Some(transform_function_from_parts(
             "EXTRACT",
-            vec![datetime_field_name(&function.field)],
+            vec![function.field.name()],
             vec![&function.this],
             scope,
             dialect,
@@ -1485,33 +1489,6 @@ fn literal_argument(expression: &Expression, dialect: DialectType) -> Option<Str
         Expression::Var(var) => Some(var.this.clone()),
         Expression::DataType(data_type) => render_data_type(data_type, dialect),
         _ => None,
-    }
-}
-
-fn datetime_field_name(field: &crate::expressions::DateTimeField) -> String {
-    match field {
-        crate::expressions::DateTimeField::Year => "year".to_string(),
-        crate::expressions::DateTimeField::Month => "month".to_string(),
-        crate::expressions::DateTimeField::Day => "day".to_string(),
-        crate::expressions::DateTimeField::Hour => "hour".to_string(),
-        crate::expressions::DateTimeField::Minute => "minute".to_string(),
-        crate::expressions::DateTimeField::Second => "second".to_string(),
-        crate::expressions::DateTimeField::Millisecond => "millisecond".to_string(),
-        crate::expressions::DateTimeField::Microsecond => "microsecond".to_string(),
-        crate::expressions::DateTimeField::DayOfWeek => "day_of_week".to_string(),
-        crate::expressions::DateTimeField::DayOfYear => "day_of_year".to_string(),
-        crate::expressions::DateTimeField::Week => "week".to_string(),
-        crate::expressions::DateTimeField::WeekWithModifier(modifier) => {
-            format!("week({modifier})")
-        }
-        crate::expressions::DateTimeField::Quarter => "quarter".to_string(),
-        crate::expressions::DateTimeField::Epoch => "epoch".to_string(),
-        crate::expressions::DateTimeField::Timezone => "timezone".to_string(),
-        crate::expressions::DateTimeField::TimezoneHour => "timezone_hour".to_string(),
-        crate::expressions::DateTimeField::TimezoneMinute => "timezone_minute".to_string(),
-        crate::expressions::DateTimeField::Date => "date".to_string(),
-        crate::expressions::DateTimeField::Time => "time".to_string(),
-        crate::expressions::DateTimeField::Custom(name) => name.clone(),
     }
 }
 

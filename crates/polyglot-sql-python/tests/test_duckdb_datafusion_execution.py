@@ -21,6 +21,15 @@ datafusion = pytest.importorskip("datafusion")
 
 
 QUERIES = [
+    "SELECT 7 / 2 AS v, COUNT(*) / 2 AS n FROM (VALUES (1), (2), (3)) AS t(a)",
+    "SELECT a / b AS v FROM (VALUES (7, 2), (-7, 2), (7, 0), (NULL, 2)) AS t(a, b)",
+    "SELECT SUM(a) / COUNT(*) AS v, MIN(a) / 2 AS m FROM (VALUES (1), (2)) AS t(a)",
+    "SELECT CAST(CAST(0.3 AS DECIMAL(10,1)) / CAST(0.1 AS DECIMAL(10,1)) AS INTEGER) AS v",
+    "SELECT CAST(SUM(CAST(0.3 AS DECIMAL(10,1))) / SUM(CAST(0.1 AS DECIMAL(10,1))) AS INTEGER) AS v",
+    "SELECT CAST(a / b AS INTEGER) AS v FROM (VALUES (CAST(0.3 AS DECIMAL(10,1)), CAST(0.1 AS DECIMAL(10,1)))) AS t(a,b)",
+    "SELECT a / b AS v FROM (VALUES (CAST(1 AS FLOAT), CAST(3 AS FLOAT))) AS t(a,b)",
+    "SELECT (7 // 2) / 2 AS v, 7 / 2 / 2 AS w",
+    "SELECT ROW_NUMBER() OVER () / 2 AS v FROM (VALUES (1)) AS t(a)",
     "SELECT ABS(7 / 2) // 2 AS v",
     "SELECT COALESCE(7 / 2, 0) // 2 AS v",
     "SELECT (CASE WHEN TRUE THEN 7 / 2 ELSE 0 END) // 2 AS v",
@@ -69,6 +78,10 @@ QUERIES = [
 @pytest.fixture(scope="module")
 def engines():
     source = duckdb.connect()
+    # Polyglot targets the NULL-on-zero semantics of DuckDB 1.x for //.
+    # DuckDB 2.0 introduced a setting and changed its default to raise.
+    if int(duckdb.__version__.split(".")[0]) >= 2:
+        source.execute("SET error_on_division_by_zero = false")
     yield source, datafusion.SessionContext()
     source.close()
 

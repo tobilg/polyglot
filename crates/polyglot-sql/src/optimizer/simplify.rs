@@ -202,8 +202,10 @@ impl Simplifier {
             Expression::Paren(paren) => self.simplify_paren(*paren),
 
             // Date truncation
-            Expression::DateTrunc(dt) => self.simplify_datetrunc(*dt),
-            Expression::TimestampTrunc(dt) => self.simplify_datetrunc(*dt),
+            Expression::DateTrunc(dt) => Expression::DateTrunc(self.simplify_datetrunc(dt)),
+            Expression::TimestampTrunc(dt) => {
+                Expression::TimestampTrunc(self.simplify_datetrunc(dt))
+            }
 
             // Recursively simplify children for other expressions
             other => self.simplify_children(other),
@@ -693,19 +695,10 @@ impl Simplifier {
         }
     }
 
-    /// Simplify DATE_TRUNC and TIMESTAMP_TRUNC
-    ///
-    /// Currently just simplifies children and passes through.
-    /// Future: could fold DATE_TRUNC('day', '2024-01-15') -> '2024-01-15'
-    fn simplify_datetrunc(&mut self, dt: DateTruncFunc) -> Expression {
-        let inner = self.simplify_once(dt.this);
-
-        // For now, just return with simplified inner expression
-        // A more advanced implementation would fold constant date/timestamps
-        Expression::DateTrunc(Box::new(DateTruncFunc {
-            this: inner,
-            unit: dt.unit,
-        }))
+    fn simplify_datetrunc(&mut self, mut dt: Box<DateTruncFunc>) -> Box<DateTruncFunc> {
+        dt.this = self.simplify_once(dt.this);
+        dt.zone = dt.zone.map(|zone| self.simplify_once(zone));
+        dt
     }
 
     /// Simplify equality with arithmetic (solve simple equations)
@@ -1732,10 +1725,8 @@ mod tests {
 
         // DATE_TRUNC('day', x) with a column just passes through with simplified children
         let x = make_column("x");
-        let expr = Expression::DateTrunc(Box::new(DateTruncFunc {
-            this: x.clone(),
-            unit: DateTimeField::Day,
-        }));
+        let expr =
+            Expression::DateTrunc(Box::new(DateTruncFunc::new(x.clone(), DateTimeField::Day)));
         let result = simplifier.simplify(expr);
         if let Expression::DateTrunc(dt) = &result {
             assert_eq!(gen(&dt.this), "x");

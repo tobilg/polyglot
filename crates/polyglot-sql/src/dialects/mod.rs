@@ -987,6 +987,8 @@ where
             | Expression::ArrayOverlaps(_)
             | Expression::TsMatch(_)
             | Expression::Adjacent(_)
+            | Expression::DateTrunc(_)
+            | Expression::TimestampTrunc(_)
             | Expression::Like(_)
             | Expression::ILike(_)
             | Expression::Function(_)
@@ -1865,10 +1867,6 @@ where
             f.this = transform_recursive(f.this, transform_fn)?;
             f.expression = transform_recursive(f.expression, transform_fn)?;
             Expression::DateDiff(f)
-        }
-        Expression::DateTrunc(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DateTrunc(f)
         }
         Expression::Extract(mut f) => {
             f.this = transform_recursive(f.this, transform_fn)?;
@@ -3502,6 +3500,16 @@ impl Dialect {
         let preprocessed = self.preprocess(expr)?;
         // Then apply recursive transformation
         transform_recursive(preprocessed, &|node| {
+            // Existing dialect rewrites work on source-ordered function arguments.
+            // Keep synthesized truncations in their target-independent form.
+            let node = match node {
+                Expression::DateTrunc(f) | Expression::TimestampTrunc(f)
+                    if f.original_name.is_some() =>
+                {
+                    normalization::temporal::trunc_call(*f, self.dialect_type)
+                }
+                other => other,
+            };
             // Calls with retained source semantics are lowered by the generator;
             // ordinary AST visitors and optimizer passes still see their shared node kind.
             if node.source_dialect().is_some()
@@ -4794,8 +4802,9 @@ impl Dialect {
 
         fn is_session_week_trunc(node: &Expression) -> bool {
             match node {
-                Expression::DateTrunc(date_trunc) => {
+                Expression::DateTrunc(date_trunc) | Expression::TimestampTrunc(date_trunc) => {
                     matches!(date_trunc.unit, DateTimeField::Week)
+                        || matches!(&date_trunc.unit, DateTimeField::Custom(unit) if matches!(unit.to_ascii_uppercase().as_str(), "W" | "WK" | "WEEKOFYEAR" | "WOY" | "WY"))
                 }
                 Expression::Function(function)
                     if !function.quoted && function.name.eq_ignore_ascii_case("DATE_TRUNC") =>

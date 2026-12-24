@@ -474,6 +474,11 @@ impl<'a> TypeAnnotator<'a> {
             Expression::Annotated(annotated) => self.annotate(&annotated.this),
 
             // Functions
+            Expression::DateTrunc(f) | Expression::TimestampTrunc(f)
+                if self._dialect == Some(DialectType::DuckDB) =>
+            {
+                self.annotate_duckdb_date_trunc(&f.this)
+            }
             Expression::Function(func) => self.annotate_function(func),
             Expression::IfFunc(if_func) => self.annotate_if_func(if_func),
             Expression::Nvl2(nvl2) => self.annotate_nvl2(nvl2),
@@ -966,6 +971,13 @@ impl<'a> TypeAnnotator<'a> {
                 }
             }
 
+            Expression::DateTrunc(f) | Expression::TimestampTrunc(f) => {
+                self.annotate_in_place(&mut f.this);
+                if let Some(zone) = &mut f.zone {
+                    self.annotate_in_place(zone);
+                }
+            }
+
             // Dedicated conditional functions
             Expression::IfFunc(f) => {
                 self.annotate_in_place(&mut f.condition);
@@ -1451,7 +1463,9 @@ impl<'a> TypeAnnotator<'a> {
                 // dedicated nodes produced when parsing these built-ins.
                 "SUM" => return func.args.first().and_then(|arg| self.annotate_sum(arg)),
                 "COALESCE" | "IFNULL" => return self.coerce_arg_types(&func.args),
-                "DATE_TRUNC" => return self.annotate_duckdb_date_trunc(func),
+                "DATE_TRUNC" if func.args.len() == 2 => {
+                    return self.annotate_duckdb_date_trunc(&func.args[1])
+                }
                 "REGEXP_EXTRACT_ALL" => return self.annotate_duckdb_regexp_extract_all(func),
                 _ => {}
             }
@@ -1590,12 +1604,8 @@ impl<'a> TypeAnnotator<'a> {
     }
 
     /// Infer DuckDB's overloaded DATE_TRUNC return type from its temporal value argument.
-    fn annotate_duckdb_date_trunc(&mut self, func: &Function) -> Option<DataType> {
-        if func.args.len() != 2 {
-            return None;
-        }
-
-        match self.annotate(&func.args[1])? {
+    fn annotate_duckdb_date_trunc(&mut self, value: &Expression) -> Option<DataType> {
+        match self.annotate(value)? {
             DataType::Date => Some(DataType::Timestamp {
                 precision: None,
                 timezone: false,

@@ -439,16 +439,26 @@ fn duckdb_datafusion_rejects_ambiguous_division_in_both_modes() {
 }
 
 #[test]
-fn duckdb_datafusion_division_rewrites_are_scoped_to_int_div() {
-    assert_eq!(
-        transpile(
-            "SELECT 7 / 2, (7 / 2) // 2",
-            DialectType::DuckDB,
-            DialectType::DataFusion
-        )
-        .unwrap(),
-        ["SELECT 7 / 2, (CAST(7 AS DOUBLE) / 2) / nullif(2, 0)"],
-    );
+fn duckdb_datafusion_preserves_plain_and_mixed_division() {
+    for (sql, expected) in [
+        ("SELECT 7 / 2, COUNT(*) / 2 FROM t",
+         "SELECT CAST(7 AS DOUBLE) / 2, CAST(count(*) AS DOUBLE) / 2 FROM t"),
+        ("SELECT 7 / 2, (7 / 2) // 2, (7 // 2) / 2",
+         "SELECT CAST(7 AS DOUBLE) / 2, (CAST(7 AS DOUBLE) / 2) / nullif(2, 0), CAST((7 / nullif(2, 0)) AS DOUBLE) / 2"),
+        ("SELECT 7 / 2 / 2, (COUNT(DISTINCT a) - 1) / 2 FROM t",
+         "SELECT CAST(7 AS DOUBLE) / 2 / 2, CAST((count(DISTINCT a) - 1) AS DOUBLE) / 2 FROM t"),
+        ("SELECT ROW_NUMBER() OVER () / 2, NTILE(4) OVER (ORDER BY a) / 2 FROM t",
+         "SELECT CAST(ROW_NUMBER() OVER () AS DOUBLE) / 2, CAST(NTILE(4) OVER (ORDER BY a) AS DOUBLE) / 2 FROM t"),
+        ("SELECT 7::INT8 / CAST(2 AS UBIGINT), -7 / (2 + 1)",
+         "SELECT CAST(CAST(7 AS BIGINT) AS DOUBLE) / CAST(2 AS UBIGINT), CAST(-7 AS DOUBLE) / (2 + 1)"),
+        ("SELECT 7 / CAST(2 AS DOUBLE), 7 / 0",
+         "SELECT 7 / CAST(2 AS DOUBLE), CAST(7 AS DOUBLE) / 0"),
+    ] {
+        for options in [TranspileOptions::default(), TranspileOptions::strict()] {
+            let out = transpile_with_by_name(sql, "duckdb", "datafusion", &options).unwrap();
+            assert_eq!(out, [expected], "{sql}");
+        }
+    }
     // Both divisions retain their original syntax in the source dialect.
     assert_eq!(
         transpile(
@@ -459,6 +469,54 @@ fn duckdb_datafusion_division_rewrites_are_scoped_to_int_div() {
         .unwrap(),
         ["SELECT ABS(7 / NULLIF(2, 0)) // 2"],
     );
+}
+
+#[test]
+fn duckdb_datafusion_checks_column_types_before_promoting_division() {
+    let sql = "SELECT ABS(x / y), SUM(x) / COUNT(*) FROM t";
+    let integers = "('Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64')";
+    let expected = format!(
+        "SELECT ABS(CASE WHEN arrow_typeof(x) IN {integers} AND arrow_typeof(y) IN {integers} \
+         THEN CAST(x AS DOUBLE) / y ELSE x / y END), \
+         CASE WHEN arrow_typeof(sum(x)) IN {integers} \
+         THEN CAST(sum(x) AS DOUBLE) / count(*) ELSE sum(x) / count(*) END FROM t"
+    );
+    for options in [TranspileOptions::default(), TranspileOptions::strict()] {
+        let out = transpile_with_by_name(sql, "duckdb", "datafusion", &options).unwrap();
+        assert_eq!(out, [expected.as_str()]);
+        parse_one(&out[0], DialectType::DataFusion).unwrap();
+    }
+}
+
+#[test]
+fn duckdb_datafusion_preserves_non_integer_division_precision() {
+    for (sql, expected) in [
+        (
+            "SELECT CAST(CAST(0.3 AS DECIMAL(10,1)) / CAST(0.1 AS DECIMAL(10,1)) AS INTEGER)",
+            "SELECT CAST(CAST(0.3 AS DECIMAL(10, 1)) / CAST(0.1 AS DECIMAL(10, 1)) AS INT)",
+        ),
+        (
+            "SELECT SUM(CAST(0.3 AS DECIMAL(10,1))) / SUM(CAST(0.1 AS DECIMAL(10,1)))",
+            "SELECT sum(CAST(0.3 AS DECIMAL(10, 1))) / sum(CAST(0.1 AS DECIMAL(10, 1)))",
+        ),
+        (
+            "SELECT MIN(CAST(1 AS FLOAT)) / MAX(CAST(3 AS FLOAT))",
+            "SELECT min(CAST(1 AS REAL)) / max(CAST(3 AS REAL))",
+        ),
+        (
+            "SELECT 7.5 / 2, 7 / 2.0, INTERVAL '1' DAY / 2, a / CAST(2 AS FLOAT) FROM t",
+            "SELECT 7.5 / 2, 7 / 2.0, INTERVAL '1' DAY / 2, a / CAST(2 AS REAL) FROM t",
+        ),
+        (
+            "SELECT (CAST(1.7 AS INTEGER) - 2) / 3, COUNT((a, b)) / 2 FROM t",
+            "SELECT (CAST(1.7 AS INT) - 2) / 3, count(a, b) / 2 FROM t",
+        ),
+    ] {
+        for options in [TranspileOptions::default(), TranspileOptions::strict()] {
+            let out = transpile_with_by_name(sql, "duckdb", "datafusion", &options).unwrap();
+            assert_eq!(out, [expected], "{sql}");
+        }
+    }
 }
 
 #[test]

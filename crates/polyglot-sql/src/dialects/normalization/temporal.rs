@@ -9,6 +9,30 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::expressions::*;
 
+pub(in crate::dialects) fn trunc_call(trunc: DateTruncFunc, source: DialectType) -> Expression {
+    let unit = trunc.unit_sql();
+    let name = trunc.original_name.unwrap_or_else(|| "DATE_TRUNC".into());
+    let keyword = |this| Expression::Var(Box::new(Var { this }));
+    let mut args = match source {
+        DialectType::BigQuery => {
+            let part = match trunc.unit {
+                DateTimeField::WeekWithModifier(day) if day.eq_ignore_ascii_case("SUNDAY") => {
+                    keyword("WEEK".into())
+                }
+                DateTimeField::WeekWithModifier(day) => {
+                    Expression::Function(Box::new(Function::new("WEEK", vec![keyword(day)])))
+                }
+                _ => keyword(unit.to_ascii_uppercase()),
+            };
+            vec![trunc.this, part]
+        }
+        DialectType::TSQL | DialectType::Fabric => vec![keyword(unit), trunc.this],
+        _ => vec![Expression::string(unit), trunc.this],
+    };
+    args.extend(trunc.zone);
+    Expression::Function(Box::new(Function::new(name, args)))
+}
+
 #[derive(Debug)]
 pub(super) enum Action {
     ToIso8601DuckDB,
@@ -355,10 +379,7 @@ pub(super) fn rewrite(
                                 _ => DateTimeField::Custom(unit_str),
                             };
                             Ok(Expression::DateTrunc(Box::new(
-                                crate::expressions::DateTruncFunc {
-                                    this: timestamp,
-                                    unit: dt_field,
-                                },
+                                crate::expressions::DateTruncFunc::new(timestamp, dt_field),
                             )))
                         } else {
                             let new_args = vec![unit_expr, timestamp];

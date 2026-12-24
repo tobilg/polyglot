@@ -4,6 +4,46 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.12] - 2026-12-24
+
+### Added
+
+- Rust's `UpdateBuilder` and `DeleteBuilder` now support `.order_by()`,
+  `.order_by_with_options()`, and `.limit()` for single-table MySQL writes.
+  ([#626](https://github.com/tobilg/polyglot/issues/626))
+
+### Changed
+
+- The parser now represents dialect-specific date and time truncation calls
+  as `DateTrunc` or `TimestampTrunc` nodes. AST visitors can access the value,
+  truncation unit, and optional time zone. Round trips preserve BigQuery's
+  `WEEK(MONDAY)` and PostgreSQL's third `DATE_TRUNC` argument.
+  ([#627](https://github.com/tobilg/polyglot/issues/627))
+- Rust code that constructs `DateTruncFunc` with a struct literal must now
+  set `zone`, `original_name`, `original_unit`, and `inferred_type`. Use
+  `DateTruncFunc::new(this, unit)` to default all four to `None`. Existing
+  serialized expressions without these fields still deserialize.
+  ([#627](https://github.com/tobilg/polyglot/issues/627))
+
+### Fixed
+
+- Standalone expressions that begin with a scalar subquery, such as
+  `((SELECT 1)) + 1` and `(SELECT 1) IS NOT NULL`, now parse correctly.
+  ([#629](https://github.com/tobilg/polyglot/issues/629))
+- In Spark, Databricks, Hive, and generic SQL, `ORDER BY`, `LIMIT`, and
+  `OFFSET` after an unparenthesized `FROM VALUES` now apply to the enclosing
+  query, including when it combines results with a set operation.
+  ([#630](https://github.com/tobilg/polyglot/pull/630))
+- ClickHouse query parameters now accept keywords as names, including
+  `{from:DateTime}` and `{using:UInt8}`. Map literals still parse as maps.
+  ([#631](https://github.com/tobilg/polyglot/issues/631))
+- DuckDB-to-DataFusion transpilation preserves fractional results when
+  `/` divides two integers, including `7 / 2` and `COUNT(*) / 2`. For
+  columns and simple aggregates with unknown types, the generated SQL
+  checks the operand types before promoting integers to `DOUBLE`, so
+  decimal and floating-point operands retain their precision.
+  ([#632](https://github.com/tobilg/polyglot/issues/632))
+
 ## [0.14.11] - 2026-12-18
 
 ### Changed
@@ -2764,6 +2804,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.12]: https://github.com/tobilg/polyglot/compare/v0.14.11...v0.14.12
 [0.14.11]: https://github.com/tobilg/polyglot/compare/v0.14.10...v0.14.11
 [0.14.10]: https://github.com/tobilg/polyglot/compare/v0.14.9...v0.14.10
 [0.14.9]: https://github.com/tobilg/polyglot/compare/v0.14.8...v0.14.9

@@ -95,7 +95,7 @@ pub(super) fn rewrite(
                                     Expression::Add(Box::new(BinaryOp::new(date_expr, d.this)));
                                 let inner = Expression::DateTrunc(Box::new(DateTruncFunc {
                                     this: add_expr,
-                                    unit: d.unit,
+                                    ..*d
                                 }));
                                 Ok(Expression::Cast(Box::new(Cast {
                                     this: inner,

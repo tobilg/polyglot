@@ -4780,6 +4780,7 @@ fn collect_column_refs(
                 stack.push(&f.expression);
             }
             Expression::DateTrunc(f) | Expression::TimestampTrunc(f) => {
+                stack.extend(f.zone.iter());
                 stack.push(&f.this);
             }
             Expression::Extract(f) => {
@@ -5657,10 +5658,10 @@ select col_a from unioned";
             panic!("expected aliased DATE_TRUNC projection");
         };
         assert_eq!(alias.this.inferred_type(), Some(&timestamp));
-        let Expression::Function(function) = &alias.this else {
-            panic!("expected generic DATE_TRUNC function");
+        let Expression::TimestampTrunc(function) = &alias.this else {
+            panic!("expected typed DATE_TRUNC function");
         };
-        assert_eq!(function.args[1].inferred_type(), Some(&timestamp));
+        assert_eq!(function.this.inferred_type(), Some(&timestamp));
     }
 
     #[test]

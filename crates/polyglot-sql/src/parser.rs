@@ -2277,16 +2277,61 @@ impl Parser {
         false
     }
 
-    fn parse_parenthesized_statement_or_expression(&mut self) -> Result<Expression> {
-        let next_is_explain = self.starts_parenthesized_explain(1);
+    // A scalar subquery can start a standalone expression. Look past the
+    // balanced group so the expression parser handles all operator precedence,
+    // while query modifiers and set operations retain their outer scope.
+    fn parenthesized_query_starts_expression(&self) -> bool {
+        let mut depth = 0;
+        for (offset, token) in self.tokens[self.current..].iter().enumerate() {
+            match token.token_type {
+                TokenType::LParen => depth += 1,
+                TokenType::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.peek_nth(offset + 1).is_some_and(|next| {
+                            !matches!(
+                                next.token_type,
+                                TokenType::Eof
+                                    | TokenType::Semicolon
+                                    | TokenType::RParen
+                                    | TokenType::Comma
+                                    | TokenType::As
+                                    | TokenType::Union
+                                    | TokenType::Intersect
+                                    | TokenType::Except
+                                    | TokenType::Inner
+                                    | TokenType::Left
+                                    | TokenType::Right
+                                    | TokenType::Full
+                                    | TokenType::Order
+                                    | TokenType::Limit
+                                    | TokenType::Offset
+                                    | TokenType::Fetch
+                                    | TokenType::Distribute
+                                    | TokenType::Sort
+                                    | TokenType::Cluster
+                            )
+                        });
+                    }
+                }
+                TokenType::Semicolon | TokenType::Eof => break,
+                _ => {}
+            }
+        }
+        false
+    }
 
-        if self.check_next(TokenType::Select)
+    fn parse_parenthesized_statement_or_expression(&mut self) -> Result<Expression> {
+        let direct = self.check_next(TokenType::Select)
             || self.check_next(TokenType::With)
             || self.check_next(TokenType::Pivot)
             || self.check_next(TokenType::Unpivot)
             || self.check_next(TokenType::From)
-            || next_is_explain
-        {
+            || self.starts_parenthesized_explain(1);
+        let nested = self.starts_nested_query();
+        let scalar = (direct || nested) && self.parenthesized_query_starts_expression();
+
+        if direct && !scalar {
             self.skip(); // consume (
             let inner = self.parse_statement()?;
             self.expect(TokenType::RParen)?;
@@ -2309,7 +2354,7 @@ impl Parser {
             }));
             let result = self.parse_set_operation(subquery)?;
             self.parse_query_modifiers(result)
-        } else if self.starts_nested_query() {
+        } else if nested && !scalar {
             self.skip(); // consume (
             let inner = self.parse_statement()?;
             let result = self.parse_set_operation(inner)?;
@@ -8077,39 +8122,13 @@ impl Parser {
     /// Parse a datetime field for EXTRACT function (YEAR, MONTH, DAY, etc.)
     fn parse_datetime_field(&mut self) -> Result<DateTimeField> {
         let token = self.advance()?;
-        let original_name = token.text.to_string();
-        let name = original_name.to_ascii_uppercase();
-        match name.as_str() {
-            "YEAR" => Ok(DateTimeField::Year),
-            "MONTH" => Ok(DateTimeField::Month),
-            "DAY" => Ok(DateTimeField::Day),
-            "HOUR" => Ok(DateTimeField::Hour),
-            "MINUTE" => Ok(DateTimeField::Minute),
-            "SECOND" => Ok(DateTimeField::Second),
-            "MILLISECOND" => Ok(DateTimeField::Millisecond),
-            "MICROSECOND" => Ok(DateTimeField::Microsecond),
-            "DOW" | "DAYOFWEEK" => Ok(DateTimeField::DayOfWeek),
-            "DOY" | "DAYOFYEAR" => Ok(DateTimeField::DayOfYear),
-            "WEEK" => {
-                // Check for modifier like WEEK(monday)
-                if self.match_token(TokenType::LParen) {
-                    let modifier = self.expect_identifier_or_keyword()?;
-                    self.expect(TokenType::RParen)?;
-                    Ok(DateTimeField::WeekWithModifier(modifier))
-                } else {
-                    Ok(DateTimeField::Week)
-                }
-            }
-            "QUARTER" => Ok(DateTimeField::Quarter),
-            "EPOCH" => Ok(DateTimeField::Epoch),
-            "TIMEZONE" => Ok(DateTimeField::Timezone),
-            "TIMEZONE_HOUR" => Ok(DateTimeField::TimezoneHour),
-            "TIMEZONE_MINUTE" => Ok(DateTimeField::TimezoneMinute),
-            "DATE" => Ok(DateTimeField::Date),
-            "TIME" => Ok(DateTimeField::Time),
-            // Allow arbitrary field names for dialect-specific functionality
-            _ => Ok(DateTimeField::Custom(original_name)),
+        let field = DateTimeField::from_name(&token.text);
+        if field == DateTimeField::Week && self.match_token(TokenType::LParen) {
+            let modifier = self.expect_identifier_or_keyword()?;
+            self.expect(TokenType::RParen)?;
+            return Ok(DateTimeField::WeekWithModifier(modifier));
         }
+        Ok(field)
     }
 
     /// Parse a table expression followed by any joins
@@ -41227,7 +41246,22 @@ impl Parser {
             return Ok(expr);
         }
 
-        self.parse_generic_function(name, quoted)
+        let mut expr = self.parse_generic_function(name, quoted)?;
+        if !quoted
+            && matches!(
+                upper_name,
+                "DATE_TRUNC" | "DATETRUNC" | "TIMESTAMP_TRUNC" | "DATETIME_TRUNC"
+            )
+        {
+            if let Expression::Function(f) = &mut expr {
+                if !f.distinct && f.trailing_comments.is_empty() {
+                    if let Some(trunc) = self.try_date_trunc(upper_name, &mut f.args) {
+                        return Ok(trunc);
+                    }
+                }
+            }
+        }
+        Ok(expr)
     }
 
     fn parse_typed_aggregate_family(
@@ -62189,13 +62223,21 @@ impl Parser {
         let start = self.current;
         self.skip(); // consume {
 
-        if !(self.is_identifier_token() || self.is_safe_keyword_as_identifier()) {
+        // ClickHouse accepts bare words here, including structural keywords.
+        // The tokenizer gives these four words dedicated tokens that are not
+        // classified as keywords. Keep literal keys on the map parsing path.
+        if !(self.is_identifier_or_keyword_token()
+            || matches!(
+                self.peek().token_type,
+                TokenType::Both | TokenType::Leading | TokenType::Trailing | TokenType::Using
+            ))
+        {
             self.current = start;
             return Ok(None);
         }
         let name = self.advance_text()?;
 
-        if !self.match_token(TokenType::Colon) {
+        if !self.match_token(TokenType::Colon) || !self.is_identifier_or_keyword_token() {
             self.current = start;
             return Ok(None);
         }
@@ -63087,6 +63129,71 @@ impl Parser {
             let taken = std::mem::replace(&mut args[idx], Expression::Null(Null));
             args[idx] = Self::date_part_arg_to_var(taken);
         }
+    }
+
+    // Only consume the arguments once the complete signature is recognized.
+    // A dynamic unit (e.g. a PostgreSQL column) must stay an expression.
+    fn try_date_trunc(&self, name: &str, args: &mut Vec<Expression>) -> Option<Expression> {
+        use crate::dialects::DialectType::*;
+        let dialect = self.config.dialect?;
+        let bigquery = dialect == BigQuery;
+        let has_zone = args.len() == 3 && matches!(dialect, PostgreSQL | BigQuery | ClickHouse);
+        if args.len() != 2 && !has_zone {
+            return None;
+        }
+        let date = match (dialect, name) {
+            (BigQuery, "DATE_TRUNC" | "DATETIME_TRUNC" | "TIMESTAMP_TRUNC") => name == "DATE_TRUNC",
+            (ClickHouse, "DATETRUNC" | "DATE_TRUNC") => true,
+            (TSQL | Fabric, "DATETRUNC") => false,
+            (Snowflake | DuckDB | Trino | Presto | Athena, "DATE_TRUNC")
+            | (DuckDB, "DATETRUNC") => {
+                matches!(&args[1], Expression::Cast(c) if c.to == DataType::Date)
+            }
+            (PostgreSQL | Redshift | Spark | Databricks | Exasol | StarRocks, "DATE_TRUNC") => {
+                false
+            }
+            _ => return None,
+        };
+        let mut original_unit = None;
+        let unit = match &args[usize::from(bigquery)] {
+            Expression::Literal(lit) if !bigquery => {
+                let Literal::String(unit) = lit.as_ref() else {
+                    return None;
+                };
+                original_unit = Some(unit.clone());
+                DateTimeField::from_name(unit)
+            }
+            part @ Expression::Var(_) if dialect == Snowflake => {
+                self.try_parse_date_part_field_identifier_expr(part)?
+            }
+            Expression::Var(v) => {
+                original_unit = Some(v.this.clone());
+                DateTimeField::from_name(&v.this)
+            }
+            Expression::Function(f)
+                if bigquery && f.name.eq_ignore_ascii_case("WEEK") && f.args.len() == 1 =>
+            {
+                let Expression::Var(day) = &f.args[0] else {
+                    return None;
+                };
+                DateTimeField::WeekWithModifier(day.this.clone())
+            }
+            _ => return None,
+        };
+        let zone = if has_zone { args.pop() } else { None };
+        let trunc = Box::new(DateTruncFunc {
+            this: args.swap_remove(usize::from(!bigquery)),
+            unit,
+            zone,
+            original_unit,
+            inferred_type: None,
+            original_name: Some(name.to_string()),
+        });
+        Some(if date {
+            Expression::DateTrunc(trunc)
+        } else {
+            Expression::TimestampTrunc(trunc)
+        })
     }
 
     fn date_part_arg_to_var(expr: Expression) -> Expression {
@@ -70077,6 +70184,27 @@ mod tests {
                     left = &paren.this;
                 }
                 assert_eq!(mul.right, Expression::number(2));
+            }
+        }
+    }
+
+    #[test]
+    fn test_leading_scalar_subquery_operators() {
+        use crate::DialectType::{DuckDB, PostgreSQL, Snowflake};
+        for dialect in [Snowflake, PostgreSQL, DuckDB] {
+            for sql in [
+                "(SELECT 1) + 1",
+                "((SELECT 1)) + 1",
+                "((SELECT COUNT(*) FROM t)) + 1 * 2",
+                "((SELECT 1) + 1) * 2",
+                "(SELECT 1) IS NOT NULL",
+                "(SELECT 1) = 1 AND TRUE",
+            ] {
+                let expr = crate::parse_one(sql, dialect).unwrap();
+                let select = crate::parse_one(&format!("SELECT {sql}"), dialect).unwrap();
+                let projected = &select.as_select().unwrap().expressions[0];
+                assert_eq!(expr.variant_name(), projected.variant_name(), "{sql}");
+                assert_eq!(crate::generate(&expr, dialect).unwrap(), sql, "{dialect:?}");
             }
         }
     }

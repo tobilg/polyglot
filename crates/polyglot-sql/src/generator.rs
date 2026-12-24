@@ -24050,11 +24050,24 @@ impl Generator {
 
     fn generate_date_trunc(&mut self, f: &DateTruncFunc) -> Result<()> {
         if self.config.dialect == Some(DialectType::BigQuery) {
-            self.write_keyword("DATE_TRUNC");
+            let name = match f.original_name.as_deref() {
+                Some("TIMESTAMP_TRUNC") => "TIMESTAMP_TRUNC",
+                Some("DATETIME_TRUNC") => "DATETIME_TRUNC",
+                _ => "DATE_TRUNC",
+            };
+            self.write_keyword(name);
             self.write("(");
             self.generate_expression(&f.this)?;
             self.write(", ");
-            self.write_datetime_field(&f.unit);
+            if f.original_unit.is_some() {
+                self.write(&f.unit_sql());
+            } else {
+                self.write_datetime_field(&f.unit);
+            }
+            if let Some(zone) = &f.zone {
+                self.write(", ");
+                self.generate_expression(zone)?;
+            }
             self.write(")");
             return Ok(());
         }
@@ -24071,10 +24084,14 @@ impl Generator {
         } else {
             self.write_keyword("DATE_TRUNC");
         }
-        self.write("('");
-        self.write_datetime_field(&f.unit);
-        self.write("', ");
+        self.write("(");
+        self.generate_string_literal(&f.unit_sql())?;
+        self.write(", ");
         self.generate_expression(&f.this)?;
+        if let Some(zone) = &f.zone {
+            self.write(", ");
+            self.generate_expression(zone)?;
+        }
         self.write(")");
         Ok(())
     }

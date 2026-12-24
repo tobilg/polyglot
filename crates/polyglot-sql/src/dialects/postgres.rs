@@ -576,17 +576,6 @@ impl DialectImpl for PostgresDialect {
                 ))))
             }
 
-            // TimestampTrunc -> DATE_TRUNC
-            Expression::TimestampTrunc(f) => {
-                // Convert DateTimeField to string expression for DATE_TRUNC
-                let unit_str = format!("{:?}", f.unit).to_lowercase();
-                let args = vec![Expression::string(&unit_str), f.this];
-                Ok(Expression::Function(Box::new(Function::new(
-                    "DATE_TRUNC".to_string(),
-                    args,
-                ))))
-            }
-
             // TimeFromParts -> MAKE_TIME
             Expression::TimeFromParts(f) => {
                 let mut args = Vec::new();

@@ -276,6 +276,8 @@ pub(crate) fn apply_order_by(
         Expression::Union(set) => &mut set.order_by,
         Expression::Intersect(set) => &mut set.order_by,
         Expression::Except(set) => &mut set.order_by,
+        Expression::Update(stmt) => &mut stmt.order_by,
+        Expression::Delete(stmt) => &mut stmt.order_by,
         _ => return Err(invalid_method("order_by", expression)),
     };
     if append {
@@ -345,6 +347,8 @@ pub(crate) fn apply_limit(expression: &mut Expression, value: Expression) -> Res
         Expression::Union(set) => set.limit = Some(Box::new(value)),
         Expression::Intersect(set) => set.limit = Some(Box::new(value)),
         Expression::Except(set) => set.limit = Some(Box::new(value)),
+        Expression::Update(stmt) => stmt.limit = Some(value),
+        Expression::Delete(stmt) => stmt.limit = Some(value),
         _ => return Err(invalid_method("limit", expression)),
     }
     Ok(())
