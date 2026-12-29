@@ -43326,8 +43326,12 @@ impl Parser {
 
         let filter = self.parse_filter_clause()?;
 
-        // Check for postfix IGNORE NULLS / RESPECT NULLS after RParen
-        let ignore_nulls = if ignore_nulls.is_some() {
+        // In BigQuery, NULLS after a scalar call belongs to the enclosing
+        // aggregate, e.g. ARRAY_AGG(NULLIF(x, '') IGNORE NULLS).
+        let ignore_nulls = if ignore_nulls.is_some()
+            || (!is_known_agg
+                && self.config.dialect == Some(crate::dialects::DialectType::BigQuery))
+        {
             ignore_nulls
         } else if self.match_keywords(&[TokenType::Ignore, TokenType::Nulls]) {
             Some(true)
@@ -71846,6 +71850,20 @@ OPTIONS (
         );
         let result = generated.unwrap();
         assert_eq!(result.trim(), sql, "Round-trip mismatch for: {}", sql);
+    }
+
+    #[test]
+    fn test_bigquery_array_agg_nulls_after_scalar_call() {
+        for modifier in ["IGNORE NULLS", "RESPECT NULLS"] {
+            for arg in ["NULLIF(c.a, '')", "CONCAT(c.a, c.b)"] {
+                assert_bigquery_roundtrip(&format!(
+                    "SELECT ARRAY_AGG({arg} {modifier}) FROM t AS c"
+                ));
+            }
+        }
+        assert_bigquery_roundtrip(
+            "SELECT ARRAY_AGG(NULLIF(c.a, '') IGNORE NULLS ORDER BY c.a LIMIT 3) FROM t AS c",
+        );
     }
 
     fn assert_bigquery_generates(sql: &str, expected: &str) {

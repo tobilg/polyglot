@@ -9,7 +9,6 @@ use crate::builder::{self, Expr};
 use crate::dialects::Dialect;
 use crate::error::{Error, Result};
 use crate::expressions::*;
-use crate::generator::NotInStyle;
 use crate::Expression;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "bindings")]
@@ -497,11 +496,7 @@ pub fn execute(request: &BuildRequest) -> Result<BuildResult> {
         BuilderOutput::Ast => Ok(BuildResult::Ast(expression)),
         BuilderOutput::Sql { dialect } => {
             let dialect = resolve_dialect(dialect)?;
-            dialect
-                .generate_with_overrides(&expression, |config| {
-                    config.not_in_style = NotInStyle::Infix;
-                })
-                .map(BuildResult::Sql)
+            builder::generate_builder_sql(&expression, &dialect).map(BuildResult::Sql)
         }
     }
 }

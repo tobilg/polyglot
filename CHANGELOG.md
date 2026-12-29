@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.13] - 2026-12-29
+
+### Added
+
+- The Rust builder now supports named parameters with `param("tenant_id")`
+  (`:tenant_id`) and positional parameters with `placeholder()` (`?`).
+  ([#637](https://github.com/tobilg/polyglot/issues/637))
+- Rust builders for selects, set operations, updates, and deletes now accept
+  expressions such as `.limit_expr(param("limit"))`. Selects and set
+  operations also support `.offset_expr()`.
+  ([#638](https://github.com/tobilg/polyglot/issues/638))
+- Rust's `exists()` and `not_exists()` helpers turn queries into predicates
+  without parsing SQL fragments.
+  ([#639](https://github.com/tobilg/polyglot/issues/639))
+- Rust builders and expressions now support `.to_dialect_sql(DialectType::TiDB)`
+  and other target dialects. `.to_sql()` continues to generate generic SQL.
+  ([#640](https://github.com/tobilg/polyglot/issues/640))
+
+### Fixed
+
+- BigQuery round trips now keep `IGNORE NULLS` and `RESPECT NULLS` on
+  `ARRAY_AGG` when its argument is a scalar call such as `NULLIF` or `CONCAT`.
+  ([#636](https://github.com/tobilg/polyglot/issues/636))
+- TiDB SQL generation now preserves `DATETIME` and its fractional precision
+  in expressions such as `CAST(x AS DATETIME(3))`.
+  ([#640](https://github.com/tobilg/polyglot/issues/640))
+
 ## [0.14.12] - 2026-12-24
 
 ### Added
@@ -2804,6 +2831,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.13]: https://github.com/tobilg/polyglot/compare/v0.14.12...v0.14.13
 [0.14.12]: https://github.com/tobilg/polyglot/compare/v0.14.11...v0.14.12
 [0.14.11]: https://github.com/tobilg/polyglot/compare/v0.14.10...v0.14.11
 [0.14.10]: https://github.com/tobilg/polyglot/compare/v0.14.9...v0.14.10

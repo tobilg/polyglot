@@ -2,7 +2,7 @@ package polyglot
 
 import "encoding/json"
 
-const sdkVersion = "0.14.12"
+const sdkVersion = "0.14.13"
 
 func Version() string {
 	return sdkVersion

@@ -9,8 +9,9 @@
 //!
 //! The builder is organized around a few key concepts:
 //!
-//! - **Expression helpers** ([`col`], [`lit`], [`star`], [`null`], [`boolean`], [`func`],
-//!   [`cast`], [`alias`], [`sql_expr`], [`condition`]) create leaf-level [`Expr`] values.
+//! - **Expression helpers** ([`col`], [`lit`], [`param`], [`placeholder`], [`star`], [`null`],
+//!   [`boolean`], [`func`], [`cast`], [`alias`], [`sql_expr`], [`condition`]) create
+//!   leaf-level [`Expr`] values.
 //! - **Query starters** ([`select`], [`from`], [`delete`], [`insert_into`], [`update`])
 //!   return fluent builder structs ([`SelectBuilder`], [`DeleteBuilder`], etc.).
 //! - **[`Expr`]** wraps an [`Expression`] and exposes operator methods (`.eq()`, `.gt()`,
@@ -19,6 +20,18 @@
 //!   `f64`, and other primitives wherever an expression or literal is expected.
 //!
 //! # Examples
+//!
+//! Use [`SelectBuilder::to_dialect_sql`] for a specific database or
+//! [`SelectBuilder::to_sql`] for generic SQL.
+//!
+//! ```
+//! use polyglot_sql::{builder::*, DialectType};
+//!
+//! let sql = select(["id"]).from("jobs")
+//!     .where_(col("tenant_id").eq(placeholder()))
+//!     .to_dialect_sql(DialectType::TiDB);
+//! assert_eq!(sql, "SELECT id FROM jobs WHERE tenant_id = ?");
+//! ```
 //!
 //! ```
 //! use polyglot_sql::builder::*;
@@ -58,8 +71,9 @@
 pub mod plan;
 
 use crate::ast_mutation as engine;
+use crate::dialects::{Dialect, DialectType};
 use crate::expressions::*;
-use crate::generator::{Generator, GeneratorConfig, NotInStyle};
+use crate::generator::NotInStyle;
 use crate::parser::Parser;
 
 /// Controls whether a repeated list or predicate clause appends to the existing
@@ -88,12 +102,28 @@ pub struct CtasOptions {
     pub temporary: bool,
 }
 
-fn generate_builder_sql(expression: &Expression) -> String {
-    let mut generator = Generator::with_config(GeneratorConfig {
-        not_in_style: NotInStyle::Infix,
-        ..Default::default()
-    });
-    generator.generate(expression).unwrap_or_default()
+fn generate_builder_sql(
+    expression: &Expression,
+    dialect: &Dialect,
+) -> crate::error::Result<String> {
+    dialect.generate_with_overrides(expression, |config| {
+        config.not_in_style = NotInStyle::Infix;
+    })
+}
+
+macro_rules! sql_methods {
+    ($build:ident) => {
+        /// Generate generic SQL, returning an empty string if generation fails.
+        pub fn to_sql(self) -> String {
+            self.to_dialect_sql(DialectType::Generic)
+        }
+
+        /// Generate SQL in the target dialect with infix `NOT IN` formatting.
+        /// Returns an empty string if generation fails.
+        pub fn to_dialect_sql(self, dialect: DialectType) -> String {
+            generate_builder_sql(&self.$build(), &Dialect::get(dialect)).unwrap_or_default()
+        }
+    };
 }
 
 fn is_safe_identifier_name(name: &str) -> bool {
@@ -233,6 +263,30 @@ pub fn lit<V: IntoLiteral>(value: V) -> Expr {
     value.into_literal()
 }
 
+/// Create a named parameter such as `:tenant_id` from the bare name `"tenant_id"`.
+/// Bind its value separately using a driver that supports colon-style markers.
+///
+/// # Panics
+///
+/// Panics if the name does not match `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn param(name: &str) -> Expr {
+    // The generator writes parameter names verbatim, without identifier quoting.
+    assert!(is_safe_identifier_name(name), "invalid parameter name");
+    Expr(Expression::Parameter(Box::new(Parameter {
+        name: Some(name.to_owned()),
+        index: None,
+        style: ParameterStyle::Colon,
+        quoted: false,
+        string_quoted: false,
+        expression: None,
+    })))
+}
+
+/// Create an anonymous positional parameter (`?`) for prepared statements.
+pub fn placeholder() -> Expr {
+    Expr(Expression::Placeholder(Placeholder { index: None }))
+}
+
 /// Create a star (`*`) expression, typically used in `SELECT *`.
 pub fn star() -> Expr {
     Expr(Expression::star())
@@ -326,6 +380,44 @@ pub fn cast(expr: Expr, to: &str) -> Expr {
 /// [`Expr::not()`] on the expression.
 pub fn not(expr: Expr) -> Expr {
     Expr(Expression::Not(Box::new(UnaryOp::new(expr.0))))
+}
+
+/// Test whether a query returns any rows.
+///
+/// Accepts a [`SelectBuilder`], [`SetOpBuilder`], or query as [`Expression`] or [`Expr`].
+/// A derived table's alias is omitted in predicate position.
+pub fn exists(query: impl Into<Expr>) -> Expr {
+    exists_predicate(query.into(), false)
+}
+
+/// Test whether a query returns no rows. Accepts the same inputs as [`exists`].
+pub fn not_exists(query: impl Into<Expr>) -> Expr {
+    exists_predicate(query.into(), true)
+}
+
+fn exists_predicate(query: Expr, not: bool) -> Expr {
+    let this = match query.0 {
+        // EXISTS supplies its own parentheses. Keep a wrapper only when it
+        // carries additional query clauses or comments.
+        Expression::Subquery(mut sub) => {
+            if sub.order_by.is_none()
+                && sub.limit.is_none()
+                && sub.offset.is_none()
+                && sub.distribute_by.is_none()
+                && sub.sort_by.is_none()
+                && sub.cluster_by.is_none()
+                && sub.trailing_comments.is_empty()
+            {
+                sub.this
+            } else {
+                sub.alias = None;
+                sub.column_aliases.clear();
+                Expression::Subquery(sub)
+            }
+        }
+        other => other,
+    };
+    Expr(Expression::Exists(Box::new(Exists { this, not })))
 }
 
 /// Combine two expressions with `AND`.
@@ -997,6 +1089,24 @@ pub fn update(table_name: &str) -> UpdateBuilder {
 #[derive(Debug, Clone)]
 pub struct Expr(pub Expression);
 
+impl std::convert::From<Expression> for Expr {
+    fn from(query: Expression) -> Self {
+        Expr(query)
+    }
+}
+
+impl std::convert::From<SelectBuilder> for Expr {
+    fn from(query: SelectBuilder) -> Self {
+        Expr(query.build())
+    }
+}
+
+impl std::convert::From<SetOpBuilder> for Expr {
+    fn from(query: SetOpBuilder) -> Self {
+        Expr(query.build())
+    }
+}
+
 impl Expr {
     /// Consume this wrapper and return the inner [`Expression`] node.
     pub fn into_inner(self) -> Expression {
@@ -1007,7 +1117,12 @@ impl Expr {
     ///
     /// Returns an empty string if generation fails.
     pub fn to_sql(&self) -> String {
-        generate_builder_sql(&self.0)
+        self.to_dialect_sql(DialectType::Generic)
+    }
+
+    /// Generate SQL in the target dialect, returning an empty string on failure.
+    pub fn to_dialect_sql(&self, dialect: DialectType) -> String {
+        generate_builder_sql(&self.0, &Dialect::get(dialect)).unwrap_or_default()
     }
 
     // -- Comparison operators --
@@ -1279,12 +1394,13 @@ macro_rules! order_by_and_limit {
 
         /// Set the LIMIT clause to restrict the statement to `count` rows.
         pub fn limit(self, count: usize) -> Self {
+            self.limit_expr(lit(count))
+        }
+
+        /// Set or replace LIMIT with an expression, e.g. `.limit_expr(param("limit"))`.
+        pub fn limit_expr(self, limit: Expr) -> Self {
             self.edit(|expression| {
-                engine::apply_limit(
-                    expression,
-                    Expression::Literal(Box::new(Literal::Number(count.to_string()))),
-                )
-                .expect("builder accepts LIMIT clauses")
+                engine::apply_limit(expression, limit.0).expect("builder accepts LIMIT clauses")
             })
         }
     };
@@ -1473,12 +1589,14 @@ impl SelectBuilder {
 
     /// Set the OFFSET clause to skip the first `count` rows.
     pub fn offset(self, count: usize) -> Self {
+        self.offset_expr(lit(count))
+    }
+
+    /// Set or replace OFFSET with an expression, e.g. `.offset_expr(param("skip"))`.
+    pub fn offset_expr(self, offset: Expr) -> Self {
         self.edit(|expression| {
-            engine::apply_offset(
-                expression,
-                Expression::Literal(Box::new(Literal::Number(count.to_string()))),
-            )
-            .expect("select builder accepts OFFSET clauses")
+            engine::apply_offset(expression, offset.0)
+                .expect("select builder accepts OFFSET clauses")
         })
     }
 
@@ -1679,13 +1797,7 @@ impl SelectBuilder {
         Expression::Select(Box::new(self.select))
     }
 
-    /// Consume this builder, generate, and return the SQL string.
-    ///
-    /// Uses canonical builder rendering (including infix `NOT IN`) and returns an empty
-    /// string if generation fails.
-    pub fn to_sql(self) -> String {
-        generate_builder_sql(&self.build())
-    }
+    sql_methods!(build);
 }
 
 // ---------------------------------------------------------------------------
@@ -1731,10 +1843,7 @@ impl DeleteBuilder {
         Expression::Delete(Box::new(self.delete))
     }
 
-    /// Consume this builder, generate, and return the SQL string.
-    pub fn to_sql(self) -> String {
-        generate_builder_sql(&self.build())
-    }
+    sql_methods!(build);
 }
 
 // ---------------------------------------------------------------------------
@@ -1807,10 +1916,7 @@ impl InsertBuilder {
         Expression::Insert(Box::new(self.insert))
     }
 
-    /// Consume this builder, generate, and return the SQL string.
-    pub fn to_sql(self) -> String {
-        generate_builder_sql(&self.build())
-    }
+    sql_methods!(build);
 }
 
 // ---------------------------------------------------------------------------
@@ -1884,10 +1990,7 @@ impl UpdateBuilder {
         Expression::Update(Box::new(self.update))
     }
 
-    /// Consume this builder, generate, and return the SQL string.
-    pub fn to_sql(self) -> String {
-        generate_builder_sql(&self.build())
-    }
+    sql_methods!(build);
 }
 
 // ---------------------------------------------------------------------------
@@ -1964,6 +2067,8 @@ pub struct CaseBuilder {
 }
 
 impl CaseBuilder {
+    sql_methods!(build_expr);
+
     /// Add a `WHEN condition THEN result` branch to the CASE expression.
     ///
     /// For a searched CASE ([`case()`]), `condition` is a boolean predicate. For a simple
@@ -2140,18 +2245,24 @@ impl SetOpBuilder {
     }
 
     /// Restrict the combined set operation result to `count` rows.
-    pub fn limit(mut self, count: usize) -> Self {
-        self.limit = Some(Box::new(Expression::Literal(Box::new(Literal::Number(
-            count.to_string(),
-        )))));
+    pub fn limit(self, count: usize) -> Self {
+        self.limit_expr(lit(count))
+    }
+
+    /// Set or replace LIMIT on the combined result with an expression.
+    pub fn limit_expr(mut self, limit: Expr) -> Self {
+        self.limit = Some(Box::new(limit.0));
         self
     }
 
     /// Skip the first `count` rows from the combined set operation result.
-    pub fn offset(mut self, count: usize) -> Self {
-        self.offset = Some(Box::new(Expression::Literal(Box::new(Literal::Number(
-            count.to_string(),
-        )))));
+    pub fn offset(self, count: usize) -> Self {
+        self.offset_expr(lit(count))
+    }
+
+    /// Set or replace OFFSET on the combined result with an expression.
+    pub fn offset_expr(mut self, offset: Expr) -> Self {
+        self.offset = Some(Box::new(offset.0));
         self
     }
 
@@ -2182,10 +2293,7 @@ impl SetOpBuilder {
         expression
     }
 
-    /// Consume this builder, generate, and return the SQL string.
-    pub fn to_sql(self) -> String {
-        generate_builder_sql(&self.build())
-    }
+    sql_methods!(build);
 }
 
 /// Create a `UNION` (duplicate elimination) of two SELECT queries.
@@ -2562,10 +2670,7 @@ impl MergeBuilder {
         self.expression
     }
 
-    /// Consume this builder, generate, and return the SQL string.
-    pub fn to_sql(self) -> String {
-        generate_builder_sql(&self.build())
-    }
+    sql_methods!(build);
 }
 
 fn parse_simple_data_type(name: &str) -> DataType {
@@ -2621,11 +2726,74 @@ fn parse_simple_data_type(name: &str) -> DataType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generator::Generator;
 
     #[test]
     fn test_simple_select() {
         let sql = select(["id", "name"]).from("users").to_sql();
         assert_eq!(sql, "SELECT id, name FROM users");
+    }
+
+    #[test]
+    #[cfg(feature = "dialect-tidb")]
+    fn test_builder_target_dialect() {
+        let dialect = DialectType::TiDB;
+        let column = col("job id");
+        assert_eq!(column.to_sql(), r#""job id""#);
+        assert_eq!(column.to_dialect_sql(dialect), "`job id`");
+        let sql = select([column.clone()])
+            .from("job queue")
+            .where_(column.not_in([lit(1), lit(2)]))
+            .to_dialect_sql(dialect);
+        assert_eq!(
+            sql,
+            "SELECT `job id` FROM `job queue` WHERE `job id` NOT IN (1, 2)"
+        );
+
+        let sql = update("job queue")
+            .set(
+                "lease_expires_at",
+                cast(
+                    func(
+                        "TIMESTAMPADD",
+                        [col("SECOND"), lit(300), func("UTC_TIMESTAMP", [lit(3)])],
+                    ),
+                    "DATETIME(3)",
+                ),
+            )
+            .where_(col("tenant_id").eq(placeholder()))
+            .to_dialect_sql(dialect);
+        assert_eq!(
+            sql,
+            "UPDATE `job queue` SET lease_expires_at = CAST(TIMESTAMPADD(SECOND, 300, UTC_TIMESTAMP(3)) AS DATETIME(3)) WHERE tenant_id = ?"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "dialect-mysql")]
+    fn test_builder_dialect_for_statements_and_case() {
+        let dialect = DialectType::MySQL;
+        assert_eq!(
+            delete("job queue").to_dialect_sql(dialect),
+            "DELETE FROM `job queue`"
+        );
+        assert_eq!(
+            insert_into("job queue")
+                .query(select([lit(1)]))
+                .to_dialect_sql(dialect),
+            "INSERT INTO `job queue` SELECT 1"
+        );
+        assert_eq!(
+            union(select(["job id"]), select(["task id"])).to_dialect_sql(dialect),
+            "SELECT `job id` UNION SELECT `task id`"
+        );
+        assert_eq!(
+            case()
+                .when(col("job id").is_null(), lit(0))
+                .else_(lit(1))
+                .to_dialect_sql(dialect),
+            "CASE WHEN `job id` IS NULL THEN 0 ELSE 1 END"
+        );
     }
 
     #[test]
@@ -2638,6 +2806,26 @@ mod tests {
     fn test_builder_string_literal_requires_lit() {
         let sql = select([lit("Name; DROP TABLE titanic")]).to_sql();
         assert_eq!(sql, "SELECT 'Name; DROP TABLE titanic'");
+    }
+
+    #[test]
+    fn test_builder_parameters() {
+        let sql = update("jobs")
+            .set("claim_token", param("claim_token"))
+            .where_(col("tenant_id").eq(param("tenant_id")))
+            .to_sql();
+        assert_eq!(
+            sql,
+            "UPDATE jobs SET claim_token = :claim_token WHERE tenant_id = :tenant_id"
+        );
+        assert_eq!(param("token_1").0, sql_expr(":token_1").0);
+        assert_eq!(col("id").eq(placeholder()).to_sql(), "id = ?");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid parameter name")]
+    fn test_param_rejects_sql_fragments() {
+        param("id OR 1 = 1");
     }
 
     #[test]
@@ -2745,6 +2933,45 @@ mod tests {
     fn test_delete() {
         let sql = delete("users").where_(col("id").eq(lit(1))).to_sql();
         assert_eq!(sql, "DELETE FROM users WHERE id = 1");
+    }
+
+    #[test]
+    fn test_expression_limits_on_writes() {
+        let sql = update("jobs")
+            .set("claim_token", param("token"))
+            .where_(col("claimed_at").is_null())
+            .order_by(["available_at"])
+            .limit(10)
+            .limit_expr(param("limit"))
+            .to_sql();
+        assert_eq!(
+            sql,
+            "UPDATE jobs SET claim_token = :token WHERE claimed_at IS NULL ORDER BY available_at LIMIT :limit"
+        );
+        assert_eq!(
+            delete("jobs").limit_expr(placeholder()).to_sql(),
+            "DELETE FROM jobs LIMIT ?"
+        );
+    }
+
+    #[test]
+    fn test_expression_limit_and_offset_on_queries() {
+        let sql = select(["id"])
+            .from("jobs")
+            .limit_expr(param("size"))
+            .offset_expr(param("skip"))
+            .to_sql();
+        assert_eq!(sql, "SELECT id FROM jobs LIMIT :size OFFSET :skip");
+
+        let sql = union(select(["id"]).from("a"), select(["id"]).from("b"))
+            .limit_expr(param("size"))
+            .offset(5)
+            .offset_expr(param("skip"))
+            .to_sql();
+        assert_eq!(
+            sql,
+            "SELECT id FROM a UNION SELECT id FROM b LIMIT :size OFFSET :skip"
+        );
     }
 
     #[test]
@@ -3075,6 +3302,36 @@ mod tests {
     }
 
     // -- Step 5: subquery tests --
+
+    #[test]
+    fn test_exists_predicates() {
+        let probe = || {
+            select([lit(1)])
+                .from("recovery_state")
+                .where_(col("recovery_state.tenant_id").eq(col("jobs.tenant_id")))
+        };
+        let sql = select(["id"]).from("jobs").where_(exists(probe())).to_sql();
+        assert_eq!(
+            sql,
+            "SELECT id FROM jobs WHERE EXISTS(SELECT 1 FROM recovery_state WHERE recovery_state.tenant_id = jobs.tenant_id)"
+        );
+        let sql = update("jobs")
+            .set("claim_token", param("token"))
+            .where_(not_exists(probe()))
+            .to_sql();
+        assert_eq!(
+            sql,
+            "UPDATE jobs SET claim_token = :token WHERE NOT EXISTS(SELECT 1 FROM recovery_state WHERE recovery_state.tenant_id = jobs.tenant_id)"
+        );
+        assert_eq!(
+            exists(subquery(probe(), "r")).to_sql(),
+            exists(probe()).to_sql()
+        );
+        assert_eq!(
+            not_exists(union(select([lit(1)]), select([lit(2)]))).to_sql(),
+            "NOT EXISTS(SELECT 1 UNION SELECT 2)"
+        );
+    }
 
     #[test]
     fn test_subquery_in_from() {

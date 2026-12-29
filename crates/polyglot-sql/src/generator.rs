@@ -31183,10 +31183,11 @@ impl Generator {
                                 Some(DialectType::SQLite) => self.write_keyword("TEXT"),
                                 _ => self.write_keyword("VARCHAR"),
                             },
-                            // DATETIME -> TIMESTAMP for most, DATETIME for MySQL/Doris/StarRocks/Snowflake
+                            // Preserve DATETIME and its precision on dialects that support it.
                             "DATETIME" => {
                                 match self.config.dialect {
                                     Some(DialectType::MySQL)
+                                    | Some(DialectType::TiDB)
                                     | Some(DialectType::Doris)
                                     | Some(DialectType::StarRocks)
                                     | Some(DialectType::TSQL)
