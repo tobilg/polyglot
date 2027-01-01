@@ -2530,6 +2530,16 @@ pub(super) fn normalize(
                         Action::None
                     }
                 }
+                Expression::Cast(c)
+                    if source == DialectType::PostgreSQL
+                        && target == DialectType::ClickHouse
+                        && matches!(c.to, DataType::Boolean) =>
+                {
+                    if let Some(value) = types::postgres_bool_literal(&c.this) {
+                        return Ok(Expression::Boolean(crate::expressions::BooleanLiteral { value }));
+                    }
+                    Action::None
+                }
                 // For BigQuery: CAST(x AS TIMESTAMP) -> CAST(x AS DATETIME)
                 // because BigQuery's TIMESTAMP is really TIMESTAMPTZ, and
                 // DATETIME is the timezone-unaware type

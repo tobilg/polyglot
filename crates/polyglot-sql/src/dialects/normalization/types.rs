@@ -810,6 +810,22 @@ pub(super) fn rewrite(
     Ok(RewriteOutcome::Rewritten(expression))
 }
 
+// PostgreSQL boolin accepts unambiguous prefixes and ASCII whitespace.
+// In particular, "of" is false, whereas "o" could mean either on or off.
+pub(super) fn postgres_bool_literal(expr: &Expression) -> Option<bool> {
+    let Expression::Literal(literal) = expr else {
+        return None;
+    };
+    let Literal::String(text) = literal.as_ref() else {
+        return None;
+    };
+    match text.trim_ascii().to_ascii_lowercase().as_str() {
+        "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => Some(true),
+        "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) fn is_postgres_unknown_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Unknown)
         || matches!(data_type, DataType::Custom { name } if name.eq_ignore_ascii_case("UNKNOWN"))

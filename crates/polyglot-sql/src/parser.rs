@@ -34047,6 +34047,48 @@ impl Parser {
     /// PostgreSQL allows type name followed by string literal as a cast shorthand.
     /// Returns None if not a type literal pattern, so caller can fall through to parse_primary.
     fn try_parse_type_literal(&mut self) -> Result<Option<Expression>> {
+        // PostgreSQL scalar types may be keywords (INT) or identifiers (INT4).
+        // Reuse the cast parser so aliases and widths agree with ::type.
+        if self.config.dialect == Some(crate::dialects::DialectType::PostgreSQL)
+            && self.check_next(TokenType::String)
+            && (matches!(
+                self.peek().token_type,
+                TokenType::Identifier | TokenType::Var
+            ) || TYPE_TOKENS.contains(&self.peek().token_type))
+            && matches!(
+                self.peek_text().to_ascii_uppercase().as_str(),
+                "BOOL"
+                    | "BOOLEAN"
+                    | "SMALLINT"
+                    | "INT"
+                    | "INTEGER"
+                    | "BIGINT"
+                    | "INT2"
+                    | "INT4"
+                    | "INT8"
+                    | "REAL"
+                    | "FLOAT"
+                    | "FLOAT4"
+                    | "FLOAT8"
+                    | "NUMERIC"
+                    | "DECIMAL"
+                    | "TEXT"
+                    | "VARCHAR"
+            )
+        {
+            let to = self.parse_data_type()?;
+            let token = self.advance()?;
+            return Ok(Some(Expression::Cast(Box::new(Cast {
+                this: Expression::string(token.text.to_string()),
+                to,
+                trailing_comments: Vec::new(),
+                double_colon_syntax: false,
+                format: None,
+                default: None,
+                inferred_type: None,
+            }))));
+        }
+
         // Save position for backtracking
         let start_pos = self.current;
 
