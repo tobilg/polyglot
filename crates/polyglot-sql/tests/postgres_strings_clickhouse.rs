@@ -82,3 +82,40 @@ fn replacement_defaults_to_first_match_and_translates_backreferences() {
         );
     }
 }
+
+#[test]
+fn occurrences_are_one_based_and_missing_matches_are_null() {
+    assert_eq!(
+        pg("SELECT regexp_count(s, 'abc', 3, 'i')"),
+        "SELECT countMatches(substringUTF8(s, 3), '(?i)abc')"
+    );
+    assert_eq!(
+        pg("SELECT regexp_substr(s, 'a(b)', 1, 2)"),
+        "SELECT arrayElementOrNull(extractAll(s, '(a(b))'), 2)"
+    );
+    assert_eq!(
+        pg("SELECT regexp_substr(s, '(a)(b)', 1, 2, '', 2)"),
+        "SELECT arrayElementOrNull(arrayElement(extractAllGroupsVertical(s, '((a)(b))'), 2), 3)"
+    );
+    assert_eq!(
+        pg("SELECT substring(s FROM $re$a(b)$re$)"),
+        "SELECT arrayElementOrNull(extractAll(s, 'a(b)'), 1)"
+    );
+    for query in [
+        "SELECT regexp_substr(s,'a*')",
+        "SELECT regexp_substr(s,'a(b)?',1,1,'',1)",
+        "SELECT regexp_substr(s,'^a',2)",
+        "SELECT regexp_substr(s,'a',1,0)",
+        "SELECT regexp_substr(s,pattern)",
+    ] {
+        assert!(!pg(query).contains("extractAll"));
+    }
+}
+
+#[test]
+fn first_subexpression_defaults_to_the_whole_match_without_captures() {
+    assert_eq!(
+        pg("SELECT regexp_substr(s, 'foo', 1, 1, '', 1)"),
+        "SELECT arrayElementOrNull(extractAll(s, 'foo'), 1)"
+    );
+}

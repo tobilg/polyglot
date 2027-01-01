@@ -17289,6 +17289,11 @@ pub(super) fn normalize_source_functions(
         Expression::Function(Box::new(Function::new(name, args)))
     };
     if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Expression::Substring(f) = e {
+            if let Some(expr) = super::postgres_strings_clickhouse::substring(f) {
+                return Ok(Some(expr));
+            }
+        }
         if let Expression::Function(f) = e {
             if let Some(expr) = super::postgres_strings_clickhouse::rewrite(f) {
                 return Ok(Some(expr));

@@ -7,8 +7,12 @@ fn call(name: &str, args: Vec<Expression>) -> Expression {
 
 fn text(e: &Expression) -> Option<&str> {
     if let Expression::Literal(l) = e {
-        if let Literal::String(s) = l.as_ref() {
-            return Some(s);
+        match l.as_ref() {
+            Literal::String(s) => return Some(s),
+            Literal::DollarString(s) => {
+                return Some(s.split_once('\0').map_or(s.as_str(), |(_, v)| v))
+            }
+            _ => (),
         }
     }
     None
@@ -89,6 +93,22 @@ pub(super) fn rewrite(f: &Function) -> Option<Expression> {
                 }
                 _ => None,
             }
+        }
+        ("REGEXP_COUNT", [s, pattern, args @ ..]) if args.len() <= 2 => {
+            let (input, pattern) = search(s, pattern, args.first(), args.get(1))?;
+            Some(call(
+                "countMatches",
+                vec![input, Expression::string(pattern)],
+            ))
+        }
+        ("REGEXP_SUBSTR", [s, pattern, args @ ..]) if args.len() <= 4 => {
+            let (input, pattern) = search(s, pattern, args.first(), args.get(2))?;
+            let occurrence = index(args.get(1), 1)?;
+            let group = index(args.get(3), 0)?;
+            if occurrence == 0 {
+                return None;
+            }
+            Some(extract(input, pattern, occurrence, group))
         }
         ("REGEXP_SPLIT_TO_ARRAY", [s, pattern, flags @ ..]) if flags.len() <= 1 => {
             if f.args.iter().any(|e| matches!(e, Expression::Null(_))) {
@@ -216,4 +236,97 @@ fn replacement_text(replacement: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+fn index(e: Option<&Expression>, default: i64) -> Option<i64> {
+    let Some(e) = e else {
+        return Some(default);
+    };
+    let Expression::Literal(lit) = e else {
+        return None;
+    };
+    let Literal::Number(n) = lit.as_ref() else {
+        return None;
+    };
+    n.parse::<i32>().ok().filter(|n| *n >= 0).map(i64::from)
+}
+
+// The occurrence functions advance differently on zero-width matches. Keep
+// a consuming subset with no optional groups, alternation or assertions.
+// Restrict escapes to literal punctuation: character classes such as \w
+// depend on the PostgreSQL locale, and RE2 doesn't implement backreferences.
+fn search(
+    input: &Expression,
+    pattern: &Expression,
+    start: Option<&Expression>,
+    flags: Option<&Expression>,
+) -> Option<(Expression, String)> {
+    let start = index(start, 1)?;
+    let raw = text(pattern)?;
+    if start == 0
+        || raw.is_empty()
+        || raw.contains(['*', '?', '{', '}', '|', '^', '$'])
+        || raw.contains("()")
+    {
+        return None;
+    }
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !chars.next()?.is_ascii_punctuation() {
+            return None;
+        }
+    }
+    if let Some(flag) = flags {
+        if !text(flag)?.chars().all(|c| matches!(c, 'i' | 'c')) {
+            return None;
+        }
+    }
+    let (pattern, _) = regexp(
+        raw,
+        flags.map(std::slice::from_ref).unwrap_or_default(),
+        false,
+    )?;
+    let input = if start == 1 {
+        input.clone()
+    } else {
+        call(
+            "substringUTF8",
+            vec![input.clone(), Expression::number(start)],
+        )
+    };
+    Some((input, pattern))
+}
+
+fn extract(input: Expression, pattern: String, occurrence: i64, group: i64) -> Expression {
+    let occurrence = Expression::number(occurrence);
+    if group <= 1 {
+        // Both PostgreSQL group 1 and extractAll return the whole match
+        // when the pattern contains no captures. Group 0 always needs it.
+        let pattern = if group == 0 {
+            format!("({pattern})")
+        } else {
+            pattern
+        };
+        let all = call("extractAll", vec![input, Expression::string(pattern)]);
+        call("arrayElementOrNull", vec![all, occurrence])
+    } else {
+        // Supply a capture even when the user requests a group that does not exist.
+        let rows = call(
+            "extractAllGroupsVertical",
+            vec![input, Expression::string(format!("({pattern})"))],
+        );
+        let row = call("arrayElement", vec![rows, occurrence]);
+        call(
+            "arrayElementOrNull",
+            vec![row, Expression::number(group + 1)],
+        )
+    }
+}
+
+pub(super) fn substring(f: &SubstringFunc) -> Option<Expression> {
+    if f.length.is_some() {
+        return None;
+    }
+    let (input, pattern) = search(&f.this, &f.start, None, None)?;
+    Some(extract(input, pattern, 1, 1))
 }
