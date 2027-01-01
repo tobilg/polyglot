@@ -3512,11 +3512,32 @@ pub(super) fn rewrite(
                         "REGEXP_LIKE" if f.args.len() >= 2 => {
                             let str_expr = f.args[0].clone();
                             let pattern = f.args[1].clone();
-                            let flags = if f.args.len() >= 3 {
-                                Some(f.args[2].clone())
-                            } else {
-                                None
-                            };
+                            let mut flags = f.args.get(2).cloned();
+                            // ClickHouse's REGEXP_LIKE alias takes two arguments. Handle
+                            // PostgreSQL predicate flags here, before REGEXP_MATCHES
+                            // (a set-returning function) shares the RegexpLike node.
+                            if source == DialectType::PostgreSQL
+                                && target == DialectType::ClickHouse
+                            {
+                                if let Some(Expression::Literal(lit)) = &flags {
+                                    if let Literal::String(flag) = lit.as_ref() {
+                                        match flag.as_str() {
+                                            "i" => {
+                                                return Ok(Expression::RegexpILike(Box::new(
+                                                    RegexpILike {
+                                                        this: Box::new(str_expr),
+                                                        expression: Box::new(pattern),
+                                                        flag: None,
+                                                    },
+                                                )))
+                                            }
+                                            // Both engines let a dot match a newline by default.
+                                            "" | "c" | "s" => flags = None,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
                             match target {
                                 DialectType::ClickHouse
                                     if matches!(source, DialectType::Snowflake) =>

@@ -79,4 +79,7 @@ fn postgres_regexp_like_maps_supported_flags_to_two_argument_functions() {
         pg_ch("SELECT regexp_like(x, y, 'n') FROM t"),
         "SELECT REGEXP_LIKE(x, y, 'n') FROM t"
     );
+    // PostgreSQL regexp_matches returns rows of captures, not a predicate.
+    let captures = pg_ch("SELECT regexp_matches(x, y, 'i') FROM t");
+    assert!(!captures.contains("matchCaseInsensitive"), "{captures}");
 }

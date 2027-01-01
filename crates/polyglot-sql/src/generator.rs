@@ -23599,22 +23599,8 @@ impl Generator {
             self.write_keyword(" REGEXP ");
             return self.generate_expression(&f.pattern);
         }
-        if self.config.dialect == Some(DialectType::ClickHouse) {
-            // REGEXP_LIKE is a two-argument alias for match. PostgreSQL's
-            // default and 's' both let a dot match a newline, as ClickHouse does.
-            let flag = match &f.flags {
-                None => Some(""),
-                Some(Expression::Literal(lit))
-                    if self.config.source_dialect == Some(DialectType::PostgreSQL)
-                        && lit.is_string() =>
-                {
-                    Some(lit.value_str())
-                }
-                _ => None,
-            };
-            if let Some(flag @ ("" | "c" | "s" | "i")) = flag {
-                return self.generate_clickhouse_regex_match(&f.this, &f.pattern, flag == "i");
-            }
+        if self.config.dialect == Some(DialectType::ClickHouse) && f.flags.is_none() {
+            return self.generate_clickhouse_regex_match(&f.this, &f.pattern, false);
         }
         // PostgreSQL uses ~ operator for regex matching
         if matches!(self.config.dialect, Some(DialectType::PostgreSQL)) && f.flags.is_none() {
