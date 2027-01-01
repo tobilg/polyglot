@@ -149,12 +149,9 @@ impl DialectImpl for ClickHouseDialect {
         };
 
         match expr {
-            // ClickHouse 26.10 has native TRY_CAST; converting it to CAST loses
-            // its error-to-NULL behavior (vendor fixture 05316_trino_compatible_syntax).
-            Expression::TryCast(c) => Ok(Expression::TryCast(c)),
-
-            // SafeCast -> CAST in ClickHouse
-            Expression::SafeCast(c) => Ok(Expression::Cast(c)),
+            // ClickHouse 26.10 has native TRY_CAST. Even a CAST to Nullable(Bool)
+            // can throw on invalid input instead of returning NULL.
+            Expression::SafeCast(c) => Ok(Expression::TryCast(c)),
 
             // CountIf is native in ClickHouse (lowercase)
             Expression::CountIf(f) => Ok(Expression::Function(Box::new(Function::new(
