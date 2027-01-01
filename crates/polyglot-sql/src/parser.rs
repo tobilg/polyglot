@@ -63803,31 +63803,43 @@ impl Parser {
         Ok(None)
     }
 
-    /// parse_recursive_with_search - Parse SEARCH/CYCLE clause for recursive CTEs (PostgreSQL)
-    /// Syntax: SEARCH BREADTH|DEPTH FIRST BY column SET column [USING column]
-    ///     or: CYCLE column SET column USING column
-    #[allow(unused_variables, unused_mut)]
+    /// A recursive CTE can have one SEARCH followed by one CYCLE. Parse each
+    /// slot once so neither parser recursion nor AST depth depends on repeats.
     pub fn parse_recursive_with_search(&mut self) -> Result<Option<Box<Expression>>> {
-        // Check for SEARCH or CYCLE keyword
-        let kind = if self.match_text_seq(&["SEARCH"]) {
-            // SEARCH BREADTH|DEPTH FIRST BY ...
-            let search_kind = if self.match_text_seq(&["BREADTH"]) {
+        let search = if self.match_text_seq(&["SEARCH"]) {
+            let kind = if self.match_text_seq(&["BREADTH"]) {
                 "BREADTH"
             } else if self.match_text_seq(&["DEPTH"]) {
                 "DEPTH"
             } else {
-                return Ok(None);
+                return Err(self.parse_error("Expected BREADTH or DEPTH after SEARCH"));
             };
-            // Consume "FIRST BY"
             self.match_text_seq(&["FIRST"]);
             self.match_text_seq(&["BY"]);
-            search_kind.to_string()
-        } else if self.match_token(TokenType::Cycle) {
-            "CYCLE".to_string()
+            Some(self.parse_search_or_cycle_body(kind)?)
         } else {
-            return Ok(None);
+            None
         };
+        let cycle = if self.match_token(TokenType::Cycle) {
+            let clause = self.parse_search_or_cycle_body("CYCLE")?;
+            Some(Box::new(Expression::RecursiveWithSearch(Box::new(clause))))
+        } else {
+            None
+        };
+        if self.check_text_seq(&["SEARCH"]) || self.check(TokenType::Cycle) {
+            return Err(self.parse_error("Duplicate or out-of-order SEARCH or CYCLE clause"));
+        }
+        if let Some(mut clause) = search {
+            clause.next = cycle;
+            Ok(Some(Box::new(Expression::RecursiveWithSearch(Box::new(
+                clause,
+            )))))
+        } else {
+            Ok(cycle)
+        }
+    }
 
+    fn parse_search_or_cycle_body(&mut self, kind: &str) -> Result<RecursiveWithSearch> {
         // Parse the column(s) - for CYCLE this is typically a single column
         let this = self.expect_identifier()?;
         let this_expr = Expression::Identifier(Identifier::new(this));
@@ -63856,18 +63868,15 @@ impl Parser {
             None
         };
 
-        let next = self.parse_recursive_with_search()?;
-        Ok(Some(Box::new(Expression::RecursiveWithSearch(Box::new(
-            RecursiveWithSearch {
-                kind,
-                this: Box::new(this_expr),
-                expression: Box::new(expression),
-                using,
-                mark_value,
-                default_value,
-                next,
-            },
-        )))))
+        Ok(RecursiveWithSearch {
+            kind: kind.to_string(),
+            this: Box::new(this_expr),
+            expression: Box::new(expression),
+            using,
+            mark_value,
+            default_value,
+            next: None,
+        })
     }
 
     /// parse_references - Ported from Python _parse_references
