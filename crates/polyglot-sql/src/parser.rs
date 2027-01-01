@@ -48224,6 +48224,13 @@ impl Parser {
                             "NCHAR".to_string()
                         };
                         DataType::Custom { name }
+                    } else if length.is_none()
+                        && name != "BPCHAR"
+                        && self.config.dialect == Some(crate::DialectType::PostgreSQL)
+                    {
+                        // SQL CHAR defaults to one character. PostgreSQL's
+                        // unsized BPCHAR is blank-padded but has no length limit.
+                        DataType::Char { length: Some(1) }
                     } else {
                         DataType::Char { length }
                     }
