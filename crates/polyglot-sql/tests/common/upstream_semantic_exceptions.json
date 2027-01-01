@@ -498,6 +498,22 @@
   {
     "source": "generic",
     "target": "clickhouse",
+    "sql": "SELECT * FROM a INTERSECT ALL SELECT * FROM b",
+    "upstream_expected": "SELECT * FROM a INTERSECT SELECT * FROM b",
+    "reason": "ClickHouse supports INTERSECT ALL. Omitting ALL makes duplicate handling depend on intersect_default_mode. https://clickhouse.com/docs/operations/settings/settings#intersect_default_mode",
+    "vendor_expected": "SELECT * FROM a INTERSECT ALL SELECT * FROM b"
+  },
+  {
+    "source": "generic",
+    "target": "clickhouse",
+    "sql": "SELECT 1 EXCEPT ALL SELECT 1",
+    "upstream_expected": "SELECT 1 EXCEPT SELECT 1",
+    "reason": "ClickHouse supports EXCEPT ALL. Omitting ALL makes duplicate handling depend on except_default_mode. https://clickhouse.com/docs/operations/settings/settings#except_default_mode",
+    "vendor_expected": "SELECT 1 EXCEPT ALL SELECT 1"
+  },
+  {
+    "source": "generic",
+    "target": "clickhouse",
     "sql": "SELECT a FROM x UNION SELECT a FROM y FETCH FIRST 2 ROWS ONLY",
     "upstream_expected": "SELECT * FROM (SELECT a FROM x UNION DISTINCT SELECT a FROM y) AS _l_0 LIMIT 2",
     "reason": "ClickHouse supports FETCH FIRST; retain the original pagination syntax on the global set-operation wrapper. https://clickhouse.com/docs/sql-reference/statements/select/offset",

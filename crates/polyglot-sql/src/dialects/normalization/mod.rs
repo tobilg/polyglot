@@ -1529,17 +1529,6 @@ pub(super) fn normalize(
             }
         }
 
-        // ClickHouse: INTERSECT ALL -> INTERSECT (ClickHouse doesn't support ALL on INTERSECT)
-        if matches!(target, DialectType::ClickHouse) {
-            if let Expression::Intersect(ref i) = e {
-                if i.all {
-                    let mut new_i = (**i).clone();
-                    new_i.all = false;
-                    return Ok(Expression::Intersect(Box::new(new_i)));
-                }
-            }
-        }
-
         // Integer division: a / b -> CAST(a AS DOUBLE) / b for dialects that need it
         // Only from Generic source, to prevent double-wrapping
         if matches!(source, DialectType::Generic) {

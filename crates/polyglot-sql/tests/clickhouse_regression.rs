@@ -690,3 +690,24 @@ fn explain_table_override_preserves_all_clauses_and_output_format() {
     assert_eq!(output.matches("TTL").count(), 1, "{output}");
     assert_clickhouse_normalized_roundtrip(sql);
 }
+
+#[test]
+fn clickhouse_preserves_set_operation_multiplicity() {
+    // Bare operators use the server's intersect_default_mode and except_default_mode.
+    for op in ["INTERSECT", "EXCEPT"] {
+        for (input, expected) in [
+            (" ALL", " ALL"),
+            ("", " DISTINCT"),
+            (" DISTINCT", " DISTINCT"),
+        ] {
+            let sql = format!("SELECT x FROM a {op}{input} SELECT x FROM b");
+            let output =
+                polyglot_sql::transpile(&sql, DialectType::PostgreSQL, DialectType::ClickHouse)
+                    .unwrap();
+            assert_eq!(
+                output[0],
+                format!("SELECT x FROM a {op}{expected} SELECT x FROM b")
+            );
+        }
+    }
+}
