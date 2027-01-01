@@ -134,6 +134,12 @@ pub(super) fn normalize(
             }
         }
 
+        if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            if let Some(rewritten) = types::postgres_numeric::rewrite(&e) {
+                return Ok(rewritten);
+            }
+        }
+
         if matches!(source, DialectType::Teradata)
             && matches!(target, DialectType::Spark | DialectType::Databricks)
         {

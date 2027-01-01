@@ -1,3 +1,5 @@
+pub(super) mod postgres_numeric;
+
 use super::{temporal, NormalizationContext, RewriteOutcome};
 use crate::dialects::DialectType;
 use crate::error::Result;
