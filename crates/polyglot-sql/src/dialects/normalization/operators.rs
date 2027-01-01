@@ -2377,3 +2377,55 @@ fn presto_regexp_replacement_to_duckdb(replacement: &str) -> Result<String> {
     }
     Ok(converted)
 }
+
+/// PostgreSQL compares explicit ROW constructors field by field. Only rewrite
+/// predicates here: a tuple in a projection or a cast has different semantics.
+pub(super) fn normalize_postgres_row_predicate(expr: &mut Expression) {
+    fn is_row(f: &Function) -> bool {
+        !f.quoted && f.qualified_name.is_empty() && f.name.eq_ignore_ascii_case("ROW")
+    }
+
+    match expr {
+        Expression::Eq(op)
+        | Expression::Neq(op)
+        | Expression::Lt(op)
+        | Expression::Lte(op)
+        | Expression::Gt(op)
+        | Expression::Gte(op) => {
+            if let (Expression::Function(left), Expression::Function(right)) =
+                (&mut op.left, &mut op.right)
+            {
+                if is_row(left)
+                    && is_row(right)
+                    && !left.args.is_empty()
+                    && left.args.len() == right.args.len()
+                {
+                    left.name = "tuple".into();
+                    right.name = "tuple".into();
+                }
+            }
+        }
+        Expression::IsNull(test) => {
+            let Expression::Function(row) = &mut test.this else {
+                return;
+            };
+            if !is_row(row) {
+                return;
+            }
+            // A mixed row satisfies neither predicate. Negating a single
+            // whole-row IS NULL would incorrectly make IS NOT NULL true.
+            let check = if test.not { "isNotNull" } else { "isNull" };
+            let mut checks: Vec<_> = row
+                .args
+                .drain(..)
+                .map(|arg| Expression::Function(Box::new(Function::new(check, vec![arg]))))
+                .collect();
+            *expr = match checks.len() {
+                0 => Expression::true_(),
+                1 => checks.remove(0),
+                _ => Expression::Function(Box::new(Function::new("and", checks))),
+            };
+        }
+        _ => {}
+    }
+}
