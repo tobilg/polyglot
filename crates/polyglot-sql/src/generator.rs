@@ -8484,19 +8484,6 @@ impl Generator {
             Some(DialectType::Oracle) if !except.all => {
                 self.write_keyword("MINUS");
             }
-            Some(DialectType::ClickHouse) => {
-                self.write_keyword("EXCEPT");
-                let preserve_all = self.config.source_dialect.is_none()
-                    || matches!(self.config.source_dialect, Some(DialectType::ClickHouse));
-                if except.all && preserve_all {
-                    self.write_space();
-                    self.write_keyword("ALL");
-                }
-                if except.distinct {
-                    self.write_space();
-                    self.write_keyword("DISTINCT");
-                }
-            }
             Some(DialectType::BigQuery) => {
                 // BigQuery: bare EXCEPT defaults to EXCEPT DISTINCT
                 self.write_keyword("EXCEPT");
