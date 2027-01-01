@@ -17337,6 +17337,11 @@ pub(super) fn normalize_source_functions(
             }
         }
     }
+    if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Some(rewritten) = types::postgres_bytea::rewrite(e) {
+            return Ok(Some(rewritten));
+        }
+    }
     if context.source == DialectType::DuckDB && context.target == DialectType::PostgreSQL {
         if let Expression::Interval(i) = e {
             if i.unit.is_none() {

@@ -815,6 +815,8 @@ pub(super) fn is_postgres_unknown_type(data_type: &DataType) -> bool {
         || matches!(data_type, DataType::Custom { name } if name.eq_ignore_ascii_case("UNKNOWN"))
 }
 
+pub(super) mod postgres_bytea;
+
 pub(super) fn is_postgres_unknown_null_cast(cast: &Cast) -> bool {
     matches!(cast.this, Expression::Null(_)) && is_postgres_unknown_type(&cast.to)
 }
