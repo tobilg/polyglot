@@ -17165,6 +17165,11 @@ impl Generator {
                     s.as_str()
                 };
 
+                if self.config.dialect == Some(DialectType::ClickHouse) {
+                    return self
+                        .generate_string_literal(&Self::decode_postgres_escape_string(content)?);
+                }
+
                 // MySQL strips the PostgreSQL E prefix but still emits a string literal.
                 if matches!(
                     self.config.dialect,
@@ -17692,6 +17697,81 @@ impl Generator {
             }
         }
         Ok(())
+    }
+
+    // The tokenizer keeps backslash escapes in E strings but already decodes
+    // doubled quotes. Decode once before applying ClickHouse string escaping.
+    fn decode_postgres_escape_string(content: &str) -> Result<String> {
+        let invalid =
+            || crate::error::Error::unsupported("Invalid PostgreSQL escape string", "ClickHouse");
+        let mut bytes = Vec::with_capacity(content.len());
+        let mut chars = content.bytes().peekable();
+        while let Some(byte) = chars.next() {
+            if byte != b'\\' {
+                bytes.push(byte);
+                continue;
+            }
+            let escape = chars.next().ok_or_else(invalid)?;
+            match escape {
+                b'b' => bytes.push(8),
+                b'f' => bytes.push(12),
+                b'n' => bytes.push(b'\n'),
+                b'r' => bytes.push(b'\r'),
+                b't' => bytes.push(b'\t'),
+                // Octal and hex escapes denote bytes, not code points. Several
+                // consecutive escapes may together encode one UTF-8 character.
+                b'0'..=b'7' | b'x' => {
+                    let hex = escape == b'x';
+                    let radix = if hex { 16 } else { 8 };
+                    let mut value = if hex { 0 } else { escape - b'0' };
+                    if hex && !chars.peek().is_some_and(u8::is_ascii_hexdigit) {
+                        bytes.push(b'x');
+                        continue;
+                    }
+                    for _ in 0..2 {
+                        let Some(digit) = chars.peek().and_then(|b| (*b as char).to_digit(radix))
+                        else {
+                            break;
+                        };
+                        chars.next();
+                        value = value.wrapping_mul(radix as u8) | digit as u8;
+                    }
+                    bytes.push(value);
+                }
+                b'u' | b'U' => {
+                    fn read_code(chars: &mut impl Iterator<Item = u8>, len: usize) -> Option<u32> {
+                        (0..len).try_fold(0u32, |n, _| {
+                            let digit = (chars.next()? as char).to_digit(16)?;
+                            Some((n << 4) | digit)
+                        })
+                    }
+                    let code = read_code(&mut chars, if escape == b'u' { 4 } else { 8 })
+                        .ok_or_else(invalid)?;
+                    let ch = if (0xd800..=0xdbff).contains(&code) {
+                        if chars.next() != Some(b'\\') {
+                            return Err(invalid());
+                        }
+                        let len = match chars.next() {
+                            Some(b'u') => 4,
+                            Some(b'U') => 8,
+                            _ => return Err(invalid()),
+                        };
+                        let low = read_code(&mut chars, len)
+                            .filter(|n| (0xdc00..=0xdfff).contains(n))
+                            .ok_or_else(invalid)?;
+                        0x10000 + ((code - 0xd800) << 10) + low - 0xdc00
+                    } else {
+                        code
+                    };
+                    let ch = char::from_u32(ch).ok_or_else(invalid)?;
+                    bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                // PostgreSQL takes other escaped characters literally, including
+                // a quote or a backslash.
+                other => bytes.push(other),
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| invalid())
     }
 
     /// Generate a string literal with dialect-specific escaping
