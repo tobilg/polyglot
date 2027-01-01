@@ -2284,6 +2284,31 @@ fn normalize_clickhouse_float_operand(expression: Expression, source: DialectTyp
     }
 }
 
+// PostgreSQL defines the remainder by -1 as zero even for the minimum
+// signed integer. ClickHouse checks the quotient for overflow first. Give
+// it one wider dividend and retain the PostgreSQL result width and NULLs.
+pub(super) fn postgres_remainder_to_clickhouse(op: &BinaryOp) -> Option<Expression> {
+    if static_numeric_value(&op.right) != StaticNumericValue::Finite(-1.0) {
+        return None;
+    }
+    let (rank, ty) = expression_integer_type(&op.left, DialectType::PostgreSQL)?;
+    let (right_rank, right_ty) = expression_integer_type(&op.right, DialectType::PostgreSQL)?;
+    let wider = if rank.max(right_rank) == 3 {
+        "toInt128"
+    } else {
+        "toInt64"
+    };
+    let dividend = Expression::Function(Box::new(Function::new(wider, vec![op.left.clone()])));
+    let modulo = Expression::Function(Box::new(Function::new(
+        "modulo",
+        vec![dividend, op.right.clone()],
+    )));
+    Some(cast_expr(
+        modulo,
+        if right_rank > rank { right_ty } else { ty },
+    ))
+}
+
 fn normalize_source_division_to_clickhouse(
     mut division: BinaryOp,
     context: &NormalizationContext,
@@ -2306,9 +2331,20 @@ fn normalize_source_division_to_clickhouse(
             } else {
                 right_type.1
             };
+            let divisor = cast_integer_operand(division.right, &result_type);
+            // Constant folding can evaluate intDiv before ClickHouse selects
+            // a CASE arm. Defer a known zero divisor to execution so it still
+            // raises for a selected arm and leaves an unused arm alone.
+            let divisor = if context.source == DialectType::PostgreSQL
+                && static_numeric_value(&divisor) == StaticNumericValue::Zero
+            {
+                Expression::Function(Box::new(Function::new("materialize", vec![divisor])))
+            } else {
+                divisor
+            };
             return Ok(Expression::IntDiv(Box::new(BinaryFunc {
                 this: cast_integer_operand(division.left, &result_type),
-                expression: cast_integer_operand(division.right, &result_type),
+                expression: divisor,
                 original_name: None,
                 inferred_type: Some(result_type),
             })));
