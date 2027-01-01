@@ -3173,6 +3173,9 @@ pub(super) fn normalize(
                 }
                 // ARRAY_REMOVE(arr, target) -> LIST_FILTER/arrayFilter/ARRAY subquery
                 Expression::ArrayRemove(_) => match target {
+                    // ClickHouse 25.11+ has a native ARRAY_REMOVE alias. Like PostgreSQL,
+                    // it compares NULLs as equal, which a filter using <> cannot do.
+                    DialectType::ClickHouse if matches!(source, DialectType::PostgreSQL | DialectType::ClickHouse) => Action::None,
                     DialectType::DuckDB | DialectType::ClickHouse | DialectType::BigQuery => {
                         Action::Collections(collections::Action::ArrayRemoveConvert)
                     }
