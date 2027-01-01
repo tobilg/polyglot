@@ -72,6 +72,23 @@ fn json_null_differs_from_sql_null_and_scalars_serialize_as_json_text() {
 }
 
 #[test]
+fn timestamp_json_keeps_microseconds_and_uses_iso_8601() {
+    for sql in [
+        "SELECT to_json(TIMESTAMP '2024-02-29 12:34:56.123456')",
+        "SELECT to_jsonb('2024-02-29 12:34:56.123456'::timestamp)",
+    ] {
+        let result = pg(sql);
+        assert!(
+            result.contains("toDateTime64('2024-02-29 12:34:56.123456', 6, 'UTC')"),
+            "{result}"
+        );
+        assert!(result.contains("%Y-%m-%dT%H:%i:%S.%f"), "{result}");
+    }
+    assert!(!pg("SELECT to_json(TIMESTAMP '1800-01-01 00:00:00')").contains("toDateTime64"));
+    assert!(!pg("SELECT to_json(x::timestamptz)").contains("toDateTime64"));
+}
+
+#[test]
 fn jsonb_scalars_have_one_subscript_while_json_scalars_have_none() {
     assert_eq!(
         pg("SELECT '42'::jsonb -> 0"),

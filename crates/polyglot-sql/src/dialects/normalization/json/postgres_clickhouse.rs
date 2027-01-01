@@ -100,18 +100,72 @@ pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expr
 }
 
 fn serialize(arg: &Expression) -> Option<Expression> {
+    if let Expression::Literal(l) = arg {
+        if let Literal::Timestamp(s) = l.as_ref() {
+            return timestamp_json(s);
+        }
+    }
     // PostgreSQL composite values serialize as objects and timestamps use
     // ISO 8601. ClickHouse's tuple/DateTime output is not interchangeable.
     match arg {
         Expression::Tuple(_) | Expression::Interval(_) => None,
-        Expression::Literal(l) if matches!(l.as_ref(), Literal::Timestamp(_)) => None,
         Expression::Function(f) if f.name.eq_ignore_ascii_case("ROW") => None,
         Expression::Cast(c) if matches!(c.to, DataType::Json | DataType::JsonB) => {
             Some(document(arg))
         }
+        Expression::Cast(c)
+            if matches!(
+                c.to,
+                DataType::Timestamp {
+                    precision: None,
+                    timezone: false
+                }
+            ) =>
+        {
+            timestamp_json(text(&c.this)?)
+        }
         Expression::Cast(c) if matches!(c.to, DataType::Timestamp { .. }) => None,
+        // The bottom-up normalizer has already lowered TIMESTAMP '...' to
+        // Nullable(DateTime). Read the original literal before precision is lost.
+        Expression::Cast(c)
+            if matches!(&c.to, DataType::Nullable { inner }
+                if matches!(inner.as_ref(), DataType::Custom { name } if name == "DateTime")) =>
+        {
+            timestamp_json(text(&c.this)?)
+        }
         _ => Some(call("toJSONString", vec![arg.clone()])),
     }
+}
+
+// A timestamp without a time zone is a wall-clock value. Use the same fixed
+// zone at both ends to avoid local daylight-saving adjustments.
+fn timestamp_json(s: &str) -> Option<Expression> {
+    let year = s.get(..4)?.parse::<u16>().ok()?;
+    let suffix = s.get(10..)?;
+    if !(1900..=2299).contains(&year)
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'T' | b':' | b'.'))
+        || suffix.split_once('.').is_some_and(|(_, f)| f.len() > 6)
+    {
+        return None;
+    }
+    let utc = Expression::string("UTC");
+    let ts = call(
+        "toDateTime64",
+        vec![Expression::string(s), Expression::number(6), utc.clone()],
+    );
+    let iso = call(
+        "formatDateTime",
+        vec![ts, Expression::string("%Y-%m-%dT%H:%i:%S.%f"), utc],
+    );
+    // PostgreSQL omits insignificant trailing zeros, including the decimal
+    // point for whole seconds. %f always supplies six digits on ClickHouse.
+    let trimmed = call(
+        "replaceRegexpOne",
+        vec![iso, Expression::string("[.]?0+$"), Expression::string("")],
+    );
+    Some(call("toJSONString", vec![trimmed]))
 }
 
 fn type_of(doc: Expression) -> Expression {
