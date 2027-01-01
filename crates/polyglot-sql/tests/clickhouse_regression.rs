@@ -160,6 +160,16 @@ fn clickhouse_parses_array_literal_with_nested_subscript_and_cast() {
 }
 
 #[test]
+fn clickhouse_keeps_null_safe_array_remove() {
+    // The old lambda discarded NULL elements and could shadow a column named _u.
+    let sql = "SELECT ARRAY_REMOVE(a, NULL), ARRAY_REMOVE(a, _u) FROM t";
+    for source in [DialectType::PostgreSQL, DialectType::ClickHouse] {
+        let output = polyglot_sql::transpile(sql, source, DialectType::ClickHouse).unwrap();
+        assert_eq!(output[0], sql);
+    }
+}
+
+#[test]
 fn clickhouse_parses_array_literal_elements_with_type_casts() {
     assert_clickhouse_parse("SELECT [1::UInt32, 2::UInt32]::Array(UInt64)");
     assert_clickhouse_parse("SELECT [[1, 2]::Array(UInt32), [3]]::Array(Array(UInt64))");
