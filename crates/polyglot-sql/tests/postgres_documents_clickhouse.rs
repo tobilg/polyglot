@@ -101,3 +101,33 @@ fn jsonb_scalars_have_one_subscript_while_json_scalars_have_none() {
     assert!(pg("SELECT '42'::json -> 0").contains("arrayElementOrNull"));
     assert!(pg("SELECT '42'::jsonb -> 1").contains("arrayElementOrNull"));
 }
+
+#[test]
+fn path_indices_are_resolved_against_the_current_container() {
+    for sql in [
+        "SELECT j #>> '{a,0,-1}'",
+        "SELECT j #>> ARRAY['a','0','-1']",
+        "SELECT j #>> ARRAY['a','0','-1']::text[]",
+        "SELECT jsonb_extract_path_text(j,'a','0','-1')",
+    ] {
+        let out = pg(sql);
+        assert!(out.contains("JSONExtract(arrayFold("), "{out}");
+        assert!(out.contains("JSONType(d)"), "{out}");
+        assert!(out.contains("array(0, 1, -1)"), "{out}");
+    }
+    assert_eq!(pg("SELECT j #> ARRAY['a','b']"), pg("SELECT j #> '{a,b}'"));
+}
+
+#[test]
+fn null_path_elements_produce_sql_null() {
+    for sql in [
+        "SELECT j #>> '{a,NULL}'",
+        "SELECT j #> ARRAY['a',NULL]",
+        "SELECT j #> NULL::text[]",
+        "SELECT j -> NULL::int",
+        "SELECT j ->> NULL::text",
+    ] {
+        assert_eq!(pg(sql), "SELECT NULL", "{sql}");
+    }
+    assert!(pg("SELECT j #>> ARRAY['NULL']").contains("'NULL'"));
+}

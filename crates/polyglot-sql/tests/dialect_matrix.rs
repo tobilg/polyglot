@@ -1075,7 +1075,7 @@ mod strict_unsupported_regressions {
             ),
             (
                 "SELECT payload #>> '{users,0,status}' FROM events",
-                "SELECT JSONExtract(payload, 'users', 1, 'status', 'Nullable(String)') FROM events",
+                "SELECT JSONExtract(arrayFold((d, k, i) -> if(equals(JSONType(d), 'Array'), arrayElementOrNull(JSONExtractArrayRaw(d), i), nullIf(JSONExtractRaw(d, k), '')), array('users', '0', 'status'), array(0, 1, 0), CAST(payload, 'Nullable(String)')), 'Nullable(String)') FROM events",
             ),
             (
                 "SELECT JSON_EXTRACT_PATH_TEXT(payload, k1, k2) FROM events",

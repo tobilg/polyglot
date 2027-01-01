@@ -32,13 +32,18 @@ fn document(e: &Expression) -> Expression {
 pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expression> {
     match e {
         Expression::JsonExtract(f) if f.arrow_syntax && !f.hash_arrow_syntax => {
+            if null_path(&f.path) {
+                return Some(Expression::Null(Null));
+            }
             array_element(&f.this, &f.path)
         }
         Expression::JsonExtractScalar(f) if f.arrow_syntax || f.hash_arrow_syntax => {
+            if null_path(&f.path) {
+                return Some(Expression::Null(Null));
+            }
             let doc = document(&f.this);
             if f.hash_arrow_syntax {
-                let path = keys(text(&f.path)?)?;
-                return Some(extract_text(doc, path));
+                return extract_path(doc, keys(&f.path)?, true);
             }
             if let Some(value) = array_element(&f.this, &f.path) {
                 return Some(extract_text(value, vec![]));
@@ -46,8 +51,7 @@ pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expr
             Some(extract_text(doc, vec![Expression::string(text(&f.path)?)]))
         }
         Expression::JsonExtractPath(f) if f.paths.len() == 1 => {
-            let path = keys(text(&f.paths[0])?)?;
-            Some(extract_raw(document(&f.this), path))
+            extract_path(document(&f.this), keys(&f.paths[0])?, false)
         }
         Expression::JsonArrayLength(f) => Some(call("JSONLength", vec![document(&f.this)])),
         Expression::JSONBContains(f) if f.original_name.as_deref() == Some("?") => {
@@ -82,16 +86,17 @@ pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expr
                     Some(call("JSONLength", vec![document(doc)]))
                 }
                 ("TO_JSON" | "TO_JSONB", [arg]) => serialize(arg),
-                ("JSONB_EXTRACT_PATH" | "JSONB_EXTRACT_PATH_TEXT", [doc, path @ ..])
-                    if !path.is_empty() && path.iter().all(|p| text(p).is_some_and(is_key)) =>
-                {
-                    let extract = if f.name.to_ascii_uppercase().ends_with("_TEXT") {
-                        extract_text
-                    } else {
-                        extract_raw
-                    };
-                    Some(extract(document(doc), path.to_vec()))
-                }
+                (
+                    "JSON_EXTRACT_PATH"
+                    | "JSONB_EXTRACT_PATH"
+                    | "JSON_EXTRACT_PATH_TEXT"
+                    | "JSONB_EXTRACT_PATH_TEXT",
+                    [doc, path @ ..],
+                ) if !path.is_empty() => extract_path(
+                    document(doc),
+                    path.to_vec(),
+                    f.name.to_ascii_uppercase().ends_with("_TEXT"),
+                ),
                 _ => None,
             }
         }
@@ -239,29 +244,117 @@ fn extract_raw(doc: Expression, path: Vec<Expression>) -> Expression {
     )
 }
 
-// Numeric path components depend on the runtime container type.
-fn is_key(key: &str) -> bool {
-    key.parse::<i64>().is_err()
+fn null_path(path: &Expression) -> bool {
+    matches!(path, Expression::Null(_))
+        || matches!(path, Expression::Cast(c) if matches!(c.this, Expression::Null(_)))
 }
 
-fn keys(path: &str) -> Option<Vec<Expression>> {
+fn keys(path: &Expression) -> Option<Vec<Expression>> {
+    if null_path(path) {
+        return Some(vec![Expression::Null(Null)]);
+    }
+    let path = match path {
+        Expression::Cast(c) if matches!(&c.to, DataType::Array { .. }) => &c.this,
+        _ => path,
+    };
+    if let Expression::ArrayFunc(a) = path {
+        return Some(a.expressions.clone());
+    }
+    let path = text(path)?.trim();
     if path == "{}" {
         return Some(vec![]);
     }
     if path.contains(['"', '\\']) {
         return None;
     }
-    let keys = super::parse_postgres_json_path_array_literal(path)?;
-    if keys
+    let parts = super::parse_postgres_json_path_array_literal(path)?;
+    if parts.iter().any(|k| k.is_empty() || k.contains(['{', '}'])) {
+        return None;
+    }
+    Some(
+        parts
+            .into_iter()
+            .map(|k| {
+                if k.eq_ignore_ascii_case("null") {
+                    Expression::Null(Null)
+                } else {
+                    Expression::string(k)
+                }
+            })
+            .collect(),
+    )
+}
+
+fn extract_path(doc: Expression, path: Vec<Expression>, as_text: bool) -> Option<Expression> {
+    if path.iter().any(null_path) {
+        return Some(Expression::Null(Null));
+    }
+    let indices = path
         .iter()
-        .any(|k| k.is_empty() || k.eq_ignore_ascii_case("null"))
-    {
-        return None;
+        .map(|part| {
+            // Index zero is never a valid ClickHouse array element. Use it for
+            // non-integer keys, which cannot select an element of a JSON array.
+            let index = match text(part)?.trim_ascii_start().parse::<i32>() {
+                Ok(n) if n >= 0 => i64::from(n) + 1,
+                Ok(n) => i64::from(n),
+                Err(_) => 0,
+            };
+            Some(index)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if indices.iter().all(|&i| i == 0) {
+        return Some(if as_text {
+            extract_text(doc, path)
+        } else {
+            extract_raw(doc, path)
+        });
     }
-    if !keys.iter().all(|k| is_key(k)) {
-        return None;
-    }
-    Some(keys.into_iter().map(Expression::string).collect())
+    // Each step consults the current container. JSONExtractRaw(doc, 1)
+    // would otherwise also return the first member of an object. A fold
+    // evaluates the input once and keeps SQL size linear in the path length.
+    let current = Expression::column("d");
+    let is_array = call(
+        "equals",
+        vec![
+            call("JSONType", vec![current.clone()]),
+            Expression::string("Array"),
+        ],
+    );
+    let element = call(
+        "arrayElementOrNull",
+        vec![
+            call("JSONExtractArrayRaw", vec![current.clone()]),
+            Expression::column("i"),
+        ],
+    );
+    let member = extract_raw(current, vec![Expression::column("k")]);
+    let step = Expression::Lambda(Box::new(LambdaExpr {
+        parameters: vec![
+            Identifier::new("d"),
+            Identifier::new("k"),
+            Identifier::new("i"),
+        ],
+        body: call("if", vec![is_array, element, member]),
+        colon: false,
+        parameter_types: vec![],
+    }));
+    let raw = call(
+        "arrayFold",
+        vec![
+            step,
+            call("array", path),
+            call(
+                "array",
+                indices.into_iter().map(Expression::number).collect(),
+            ),
+            call("CAST", vec![doc, Expression::string("Nullable(String)")]),
+        ],
+    );
+    Some(if as_text {
+        extract_text(raw, vec![])
+    } else {
+        raw
+    })
 }
 
 // The JSONB existence operators search top-level keys and string elements.
