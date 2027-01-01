@@ -115,6 +115,21 @@ fn serialize(arg: &Expression) -> Option<Expression> {
     match arg {
         Expression::Tuple(_) | Expression::Interval(_) => None,
         Expression::Function(f) if f.name.eq_ignore_ascii_case("ROW") => None,
+        // PostgreSQL's default bytea_output is hex. Serializing the bytes
+        // directly can turn binary data into invalid UTF-8 or JSON escapes.
+        Expression::Cast(c) if matches!(c.to, DataType::VarBinary { .. }) => {
+            if matches!(c.this, Expression::Null(_)) {
+                return Some(Expression::Null(Null));
+            }
+            // Leave an undecoded bytea input literal on the existing text path.
+            let value = if text(&c.this).is_some_and(|s| s.contains('\\')) {
+                arg.clone()
+            } else {
+                let digits = call("lower", vec![call("hex", vec![arg.clone()])]);
+                call("concat", vec![Expression::string(r"\x"), digits])
+            };
+            Some(call("toJSONString", vec![value]))
+        }
         Expression::Cast(c) if matches!(c.to, DataType::Json | DataType::JsonB) => {
             Some(document(arg))
         }

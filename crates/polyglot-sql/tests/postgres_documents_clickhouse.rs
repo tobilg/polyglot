@@ -131,3 +131,19 @@ fn null_path_elements_produce_sql_null() {
     }
     assert!(pg("SELECT j #>> ARRAY['NULL']").contains("'NULL'"));
 }
+
+#[test]
+fn bytea_uses_hex_output_before_json_serialization() {
+    for sql in ["SELECT to_json('abc'::bytea)", "SELECT to_jsonb(b::bytea)"] {
+        assert!(
+            pg(sql).contains(r"toJSONString(concat('\\x', lower(hex("),
+            "{}",
+            pg(sql)
+        );
+    }
+    assert_eq!(pg("SELECT to_json(NULL::bytea)"), "SELECT NULL");
+    assert_eq!(
+        pg("SELECT to_json('abc'::text)"),
+        "SELECT toJSONString('abc'::Nullable(String))"
+    );
+}
