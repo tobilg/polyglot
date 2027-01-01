@@ -1,10 +1,5 @@
 //! Regression tests: PostgreSQL regex-match operators transpiled to ClickHouse.
-//!
-//! ClickHouse has no `REGEXP_LIKE` function and no case-insensitive regex operator; the
-//! regex-match primitive is `match(haystack, pattern)`. Previously the PostgreSQL operators
-//! `~`, `~*`, `!~`, `!~*` were emitted as `REGEXP_LIKE(...)` / an invalid `x REGEXP_ILIKE y`
-//! infix form, both of which ClickHouse rejects. They now map to `match`, with case-insensitive
-//! matching expressed via an inline `(?i)` flag.
+//! ClickHouse 26.8+ has native matchCaseInsensitive, including for expression patterns.
 
 use polyglot_sql::{transpile, DialectType};
 
@@ -29,16 +24,14 @@ fn regex_match_operator_maps_to_match() {
 }
 
 #[test]
-fn case_insensitive_regex_operator_uses_inline_flag() {
-    // A string-literal pattern gets the (?i) flag inlined for readable output.
+fn case_insensitive_regex_operator_uses_native_function() {
     assert_eq!(
         pg_ch("SELECT x ~* 'ab.*' FROM t"),
-        "SELECT match(x, '(?i)ab.*') FROM t"
+        "SELECT matchCaseInsensitive(x, 'ab.*') FROM t"
     );
-    // A non-literal pattern falls back to concat() so the flag still applies.
     assert_eq!(
         pg_ch("SELECT x ~* y FROM t"),
-        "SELECT match(x, concat('(?i)', y)) FROM t"
+        "SELECT matchCaseInsensitive(x, y) FROM t"
     );
 }
 
@@ -50,7 +43,7 @@ fn negated_regex_operators_map_to_not_match() {
     );
     assert_eq!(
         pg_ch("SELECT x !~* 'ab.*' FROM t"),
-        "SELECT NOT (match(x, '(?i)ab.*')) FROM t"
+        "SELECT NOT (matchCaseInsensitive(x, 'ab.*')) FROM t"
     );
 }
 
@@ -66,5 +59,24 @@ fn mysql_rlike_also_maps_to_clickhouse_match() {
         .expect("MySQL -> ClickHouse transpilation should succeed")
         .join("; "),
         "SELECT match(x, 'a') FROM t"
+    );
+}
+
+#[test]
+fn postgres_regexp_like_maps_supported_flags_to_two_argument_functions() {
+    assert_eq!(
+        pg_ch("SELECT regexp_like(x, y, 'i') FROM t"),
+        "SELECT matchCaseInsensitive(x, y) FROM t"
+    );
+    for flag in ["", "c", "s"] {
+        assert_eq!(
+            pg_ch(&format!("SELECT regexp_like(x, y, '{flag}') FROM t")),
+            "SELECT match(x, y) FROM t"
+        );
+    }
+    // Do not silently discard other flags.
+    assert_eq!(
+        pg_ch("SELECT regexp_like(x, y, 'n') FROM t"),
+        "SELECT REGEXP_LIKE(x, y, 'n') FROM t"
     );
 }
