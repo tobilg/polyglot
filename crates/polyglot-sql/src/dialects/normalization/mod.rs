@@ -121,6 +121,12 @@ pub(super) fn normalize(
             return Ok(rewritten);
         }
 
+        if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            if let Some(rewritten) = collections::postgres_clickhouse::rewrite(&e) {
+                return Ok(rewritten);
+            }
+        }
+
         if matches!(source, DialectType::DataFusion) && matches!(target, DialectType::DuckDB) {
             if let Expression::Function(ref function) = e {
                 if function.name.eq_ignore_ascii_case("NOW") && function.args.is_empty() {

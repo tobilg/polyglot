@@ -2571,6 +2571,11 @@ where
             f.this = transform_recursive(f.this, transform_fn)?;
             Expression::ArrayDistinct(f)
         }
+        Expression::ArrayAppend(mut f) => {
+            f.this = transform_recursive(f.this, transform_fn)?;
+            f.expression = transform_recursive(f.expression, transform_fn)?;
+            Expression::ArrayAppend(f)
+        }
         Expression::ArrayPosition(mut f) => {
             f.this = transform_recursive(f.this, transform_fn)?;
             f.expression = transform_recursive(f.expression, transform_fn)?;
