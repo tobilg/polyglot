@@ -2048,6 +2048,69 @@ fn cast_integer_operand(expression: Expression, data_type: &DataType) -> Express
     }
 }
 
+// PostgreSQL also uses these operators for bit strings, network addresses and
+// ranges. Only select ClickHouse's integer overloads for known integer operands.
+pub(super) fn postgres_bitwise_to_clickhouse(
+    expr: &Expression,
+    op: &BinaryOp,
+) -> Option<Expression> {
+    let (left_rank, left_type) = expression_integer_type(&op.left, DialectType::PostgreSQL)?;
+    let (right_rank, right_type) = expression_integer_type(&op.right, DialectType::PostgreSQL)?;
+    let function = |name: &str, args: Vec<Expression>, ty| {
+        let mut f = Function::new(name, args);
+        f.inferred_type = ty;
+        Expression::Function(Box::new(f))
+    };
+    let name = match expr {
+        Expression::BitwiseAnd(_) => "bitAnd",
+        Expression::BitwiseOr(_) => "bitOr",
+        Expression::BitwiseXor(_) => "bitXor",
+        Expression::BitwiseLeftShift(_) => "bitShiftLeft",
+        Expression::BitwiseRightShift(_) => "bitShiftRight",
+        _ => return None,
+    };
+    if matches!(
+        expr,
+        Expression::BitwiseLeftShift(_) | Expression::BitwiseRightShift(_)
+    ) {
+        // PostgreSQL promotes smallint to int before shifting, then narrows
+        // the result. On x86-64 and AArch64 only the low 5 or 6 count bits
+        // participate. An unsigned byte also avoids widening the left operand
+        // to the width of the shift count in ClickHouse.
+        let small = matches!(left_type, DataType::SmallInt { .. });
+        let width = if small {
+            DataType::Int {
+                length: None,
+                integer_spelling: true,
+            }
+        } else {
+            left_type.clone()
+        };
+        let mask = if matches!(width, DataType::BigInt { .. }) {
+            63
+        } else {
+            31
+        };
+        let count = function("toUInt8", vec![op.right.clone()], None);
+        let count = function("bitAnd", vec![count, Expression::number(mask)], None);
+        let value = cast_integer_operand(op.left.clone(), &width);
+        let shifted = function(name, vec![value, count], Some(width));
+        return Some(if small {
+            cast_expr(shifted, left_type)
+        } else {
+            shifted
+        });
+    }
+    let width = if left_rank >= right_rank {
+        left_type
+    } else {
+        right_type
+    };
+    let left = cast_integer_operand(op.left.clone(), &width);
+    let right = cast_integer_operand(op.right.clone(), &width);
+    Some(function(name, vec![left, right], Some(width)))
+}
+
 fn clickhouse_float_type(data_type: &DataType, source: DialectType) -> Option<DataType> {
     match data_type {
         DataType::Double { .. } => Some(DataType::Double {
