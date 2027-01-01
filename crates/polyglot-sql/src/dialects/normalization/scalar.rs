@@ -1,3 +1,5 @@
+mod postgres_clickhouse;
+
 use super::{normalize, operators, temporal, types, NormalizationContext, RewriteOutcome};
 use crate::dialects::{
     duckdb_to_bigquery_format, duckdb_to_presto_format, is_default_presto_date_format,
@@ -17308,6 +17310,11 @@ pub(super) fn normalize_source_functions(
             "WITH ORDINALITY is one-based; POSEXPLODE positions require an explicit offset",
             "target dialect",
         ));
+    }
+    if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Some(result) = postgres_clickhouse::rewrite(e) {
+            return Ok(Some(result));
+        }
     }
     if context.source == DialectType::Teradata && context.target == DialectType::Snowflake {
         if let Expression::Table(t) = e {
