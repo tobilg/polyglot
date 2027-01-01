@@ -658,17 +658,37 @@ pub(super) fn rewrite(
             }
 
             Action::JsonExtractToClickHouse => {
-                // JSON_EXTRACT/JSON_EXTRACT_SCALAR -> JSONExtractString(x, 'key1', idx, 'key2') for ClickHouse
+                // PostgreSQL's -> takes one key, even when the key looks like
+                // a JSONPath. Leave JSON_EXTRACT's path validation in place.
                 let raw = matches!(&e, Expression::JsonExtract(_));
+                let postgres_key = context.source == DialectType::PostgreSQL
+                    && matches!(&e, Expression::JsonExtract(f) if f.arrow_syntax && !f.hash_arrow_syntax);
                 let (this, path) = match e {
                     Expression::JsonExtract(f) => (f.this, f.path),
                     Expression::JsonExtractScalar(f) => (f.this, f.path),
                     _ => return Ok(e),
                 };
+                // The native ClickHouse JSON type drops explicit null fields
+                // and cannot store top-level scalars. Extract from the JSON
+                // text directly for PostgreSQL json/jsonb string literals.
+                let this = match this {
+                    Expression::Cast(c)
+                        if postgres_key
+                            && matches!(c.to, DataType::Json | DataType::JsonB)
+                            && matches!(&c.this, Expression::Literal(l) if l.is_string()) =>
+                    {
+                        c.this
+                    }
+                    other => other,
+                };
                 let mut args = vec![this];
                 if let Expression::Literal(lit) = &path {
                     if let Literal::String(path) = lit.as_ref() {
-                        args.extend(clickhouse_json_path_arguments(path)?);
+                        if postgres_key {
+                            args.push(Expression::string(path));
+                        } else {
+                            args.extend(clickhouse_json_path_arguments(path)?);
+                        }
                     } else {
                         return Err(crate::error::Error::unsupported(
                             "ClickHouse JSON path must be a string literal",
