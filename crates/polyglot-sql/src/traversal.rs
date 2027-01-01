@@ -528,7 +528,7 @@ pub(crate) fn transform_with_dispatch<F, P, G>(
     fallback: &G,
 ) -> crate::Result<Expression>
 where
-    F: Fn(Expression) -> crate::Result<Expression>,
+    F: Fn(Expression) -> crate::Result<Expression> + ?Sized,
     P: Fn(&Expression) -> bool,
     G: Fn(Expression, &F) -> crate::Result<Expression>,
 {
