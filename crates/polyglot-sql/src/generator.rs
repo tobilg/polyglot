@@ -23642,6 +23642,25 @@ impl Generator {
         Ok(())
     }
 
+    fn generate_clickhouse_regex_match(
+        &mut self,
+        value: &Expression,
+        pattern: &Expression,
+        insensitive: bool,
+    ) -> Result<()> {
+        // Function names are case-sensitive even with lowercase SQL keywords.
+        self.write(if insensitive {
+            "matchCaseInsensitive("
+        } else {
+            "match("
+        });
+        self.generate_expression(value)?;
+        self.write(", ");
+        self.generate_expression(pattern)?;
+        self.write(")");
+        Ok(())
+    }
+
     fn generate_regexp_like(&mut self, f: &RegexpFunc) -> Result<()> {
         use crate::dialects::DialectType;
         if self.config.dialect == Some(DialectType::SQLite) && f.flags.is_none() {
@@ -23649,19 +23668,14 @@ impl Generator {
             self.write_keyword(" REGEXP ");
             return self.generate_expression(&f.pattern);
         }
+        if self.config.dialect == Some(DialectType::ClickHouse) && f.flags.is_none() {
+            return self.generate_clickhouse_regex_match(&f.this, &f.pattern, false);
+        }
         // PostgreSQL uses ~ operator for regex matching
         if matches!(self.config.dialect, Some(DialectType::PostgreSQL)) && f.flags.is_none() {
             self.generate_expression(&f.this)?;
             self.write(" ~ ");
             self.generate_expression(&f.pattern)?;
-        } else if matches!(self.config.dialect, Some(DialectType::ClickHouse)) && f.flags.is_none()
-        {
-            // ClickHouse has no REGEXP_LIKE; the regex-match operator is match(haystack, pattern).
-            self.write("match(");
-            self.generate_expression(&f.this)?;
-            self.write(", ");
-            self.generate_expression(&f.pattern)?;
-            self.write(")");
         } else if matches!(self.config.dialect, Some(DialectType::Exasol)) && f.flags.is_none() {
             // Exasol uses REGEXP_LIKE as infix binary operator
             self.generate_expression(&f.this)?;
@@ -40766,25 +40780,8 @@ impl Generator {
             self.write(" ~* ");
             self.generate_expression(&e.expression)?;
         } else if matches!(self.config.dialect, Some(DialectType::ClickHouse)) && e.flag.is_none() {
-            // ClickHouse has no case-insensitive regex operator; use match() with an inline
-            // (?i) flag. Inline it into a string-literal pattern for readable output, and fall
-            // back to concat() so the flag also applies to a non-literal pattern expression.
-            self.write("match(");
-            self.generate_expression(&e.this)?;
-            self.write(", ");
-            if let Expression::Literal(lit) = e.expression.as_ref() {
-                if let Literal::String(s) = lit.as_ref() {
-                    let insensitive =
-                        Expression::Literal(Box::new(Literal::String(format!("(?i){s}"))));
-                    self.generate_expression(&insensitive)?;
-                    self.write(")");
-                    return Ok(());
-                }
-            }
-            self.write("concat('(?i)', ");
-            self.generate_expression(&e.expression)?;
-            self.write("))");
-            return Ok(());
+            // ClickHouse 26.8+ implements ~* with matchCaseInsensitive.
+            return self.generate_clickhouse_regex_match(&e.this, &e.expression, true);
         } else if matches!(self.config.dialect, Some(DialectType::Snowflake)) {
             // Snowflake uses REGEXP_LIKE(x, pattern, 'i')
             self.write_keyword("REGEXP_LIKE");
