@@ -19871,12 +19871,14 @@ impl Generator {
             }
         }
 
-        // Determine if we should use :: syntax based on dialect
-        // PostgreSQL prefers :: for identity, most others prefer CAST()
-        let use_double_colon = cast.double_colon_syntax && self.dialect_prefers_double_colon();
+        // ClickHouse can parse [1, 2]::Array(String) as a cast of the text
+        // '[1, 2]'. PostgreSQL array casts convert the elements themselves.
+        let use_double_colon = cast.double_colon_syntax
+            && self.dialect_prefers_double_colon()
+            && !(self.config.source_dialect == Some(DialectType::PostgreSQL)
+                && matches!(cast.to, DataType::Array { .. }));
 
         if use_double_colon {
-            // PostgreSQL :: syntax: expr::type
             self.generate_expression(&cast.this)?;
             self.write("::");
             self.generate_cast_data_type(&cast.to)?;
