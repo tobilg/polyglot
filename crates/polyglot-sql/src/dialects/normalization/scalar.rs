@@ -17281,6 +17281,8 @@ pub(super) fn expr_to_string(expr: &Expression) -> String {
     }
 }
 
+mod postgres_units;
+
 pub(super) fn normalize_source_functions(
     e: &Expression,
     context: &NormalizationContext,
@@ -17295,6 +17297,11 @@ pub(super) fn normalize_source_functions(
                 "Presto temporal types do not accept precision parameters",
                 "Presto",
             ));
+        }
+    }
+    if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Some(rewritten) = postgres_units::rewrite(e) {
+            return Ok(Some(rewritten));
         }
     }
     if context.source == DialectType::PostgreSQL
