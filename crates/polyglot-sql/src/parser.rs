@@ -12445,8 +12445,25 @@ impl Parser {
         Ok((by_name, strict, corresponding, on_columns))
     }
 
-    /// Parse ORDER BY, LIMIT, OFFSET modifiers for set operations
+    /// Parse DISTRIBUTE BY, CLUSTER BY, SORT BY, ORDER BY, LIMIT, OFFSET modifiers for set operations
     fn parse_set_operation_modifiers(&mut self, expr: &mut Expression) -> Result<()> {
+        // Parse DISTRIBUTE BY, CLUSTER BY and SORT BY (Hive/Spark)
+        let distribute_by = if self.match_keywords(&[TokenType::Distribute, TokenType::By]) {
+            Some(self.parse_distribute_by()?)
+        } else {
+            None
+        };
+        let cluster_by = if self.match_keywords(&[TokenType::Cluster, TokenType::By]) {
+            Some(self.parse_cluster_by()?)
+        } else {
+            None
+        };
+        let sort_by = if self.match_keywords(&[TokenType::Sort, TokenType::By]) {
+            Some(self.parse_sort_by()?)
+        } else {
+            None
+        };
+
         // Parse ORDER BY
         let order_by = if self.match_token(TokenType::Order) {
             self.expect(TokenType::By)?;
@@ -12477,6 +12494,9 @@ impl Parser {
         // Apply modifiers to the outermost set operation
         match expr {
             Expression::Union(ref mut union) => {
+                union.distribute_by = distribute_by;
+                union.cluster_by = cluster_by;
+                union.sort_by = sort_by;
                 if order_by.is_some() {
                     union.order_by = order_by;
                 }
@@ -12488,6 +12508,9 @@ impl Parser {
                 }
             }
             Expression::Intersect(ref mut intersect) => {
+                intersect.distribute_by = distribute_by;
+                intersect.cluster_by = cluster_by;
+                intersect.sort_by = sort_by;
                 if order_by.is_some() {
                     intersect.order_by = order_by;
                 }
@@ -12499,6 +12522,9 @@ impl Parser {
                 }
             }
             Expression::Except(ref mut except) => {
+                except.distribute_by = distribute_by;
+                except.cluster_by = cluster_by;
+                except.sort_by = sort_by;
                 if order_by.is_some() {
                     except.order_by = order_by;
                 }

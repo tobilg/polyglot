@@ -116,3 +116,28 @@ fn lateral_accepts_a_set_operation_with_a_parenthesized_first_branch() {
         }
     }
 }
+
+// After a parenthesized last branch, these clauses apply to the whole set operation.
+#[test]
+fn distribution_clauses_follow_a_parenthesized_last_branch() {
+    for dialect in [
+        DialectType::Spark,
+        DialectType::Databricks,
+        DialectType::Hive,
+    ] {
+        for from in ["(SELECT 1 AS a)", "(SELECT 1 AS a) AS x", "t"] {
+            for op in ["UNION ALL", "INTERSECT", "EXCEPT"] {
+                for clause in [
+                    "CLUSTER BY a",
+                    "SORT BY a",
+                    "DISTRIBUTE BY a",
+                    "DISTRIBUTE BY a SORT BY a DESC",
+                    "SORT BY a LIMIT 1",
+                ] {
+                    let sql = format!("SELECT a FROM {from} {op} (SELECT 2) {clause}");
+                    assert_eq!(transpile(&sql, dialect, dialect), sql, "{dialect:?}");
+                }
+            }
+        }
+    }
+}
