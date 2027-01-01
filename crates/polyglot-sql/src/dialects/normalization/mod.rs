@@ -3027,6 +3027,14 @@ pub(super) fn normalize(
                 {
                     Action::Operators(operators::Action::SimilarToToTsqlLike)
                 }
+                Expression::Mod(op)
+                    if source == DialectType::PostgreSQL && target == DialectType::ClickHouse =>
+                {
+                    if let Some(expr) = operators::postgres_remainder_to_clickhouse(op) {
+                        return Ok(expr);
+                    }
+                    Action::None
+                }
                 Expression::Div(_)
                     if matches!(
                         source,
