@@ -113,6 +113,12 @@ pub(super) fn normalize(
             e
         };
 
+        if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            if let Some(rewritten) = json::postgres_clickhouse::rewrite(&e) {
+                return Ok(rewritten);
+            }
+        }
+
         if let Some(rewritten) = scalar::normalize_source_functions(&e, &context)? {
             return Ok(rewritten);
         }

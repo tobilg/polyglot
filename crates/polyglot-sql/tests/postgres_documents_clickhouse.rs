@@ -1,0 +1,86 @@
+use polyglot_sql::{transpile, DialectType};
+
+fn pg(sql: &str) -> String {
+    transpile(sql, DialectType::PostgreSQL, DialectType::ClickHouse)
+        .unwrap()
+        .join("; ")
+}
+
+#[test]
+fn integer_arrows_do_not_select_object_members() {
+    assert_eq!(
+        pg("SELECT '[1]'::jsonb -> 0"),
+        "SELECT arrayElementOrNull(JSONExtractArrayRaw('[1]'), 1)"
+    );
+    assert_eq!(
+        pg("SELECT j ->> -1"),
+        "SELECT JSONExtract(arrayElementOrNull(JSONExtractArrayRaw(j), -1), 'Nullable(String)')"
+    );
+    assert_eq!(
+        pg("SELECT j ->> '0'"),
+        "SELECT JSONExtract(j, '0', 'Nullable(String)')"
+    );
+}
+
+#[test]
+fn inspecting_json_preserves_the_document_text() {
+    for ty in ["json", "jsonb"] {
+        let result = pg(&format!("SELECT {ty}_typeof('null'::{ty})"));
+        assert!(result.contains("JSONType('null')"), "{result}");
+        assert!(result.contains("'null'"));
+        assert_eq!(
+            pg(&format!("SELECT {ty}_array_length('[1,2]'::{ty})")),
+            "SELECT JSONLength('[1,2]')"
+        );
+    }
+    assert_eq!(
+        pg("SELECT '[true]'::jsonb #>> '{}'"),
+        "SELECT JSONExtract('[true]', 'Nullable(String)')"
+    );
+    assert_eq!(
+        pg("SELECT j #> '{a,b}'"),
+        "SELECT nullIf(JSONExtractRaw(j, 'a', 'b'), '')"
+    );
+    assert_eq!(
+        pg("SELECT jsonb_extract_path_text(j, 'a.b', 'c')"),
+        "SELECT JSONExtract(j, 'a.b', 'c', 'Nullable(String)')"
+    );
+}
+
+#[test]
+fn existence_tests_ignore_nested_keys_and_non_strings() {
+    assert_eq!(
+        pg(r#"SELECT '{"a":null}'::jsonb ? 'a'"#),
+        r#"SELECT has(JSONExtractKeys('{"a":null}'), 'a')"#
+    );
+    let result = pg(r#"SELECT jsonb '[1,"a"]' ?| ARRAY['1','a']"#);
+    assert!(result.contains("hasAny(arrayMap("), "{result}");
+    assert!(result.contains("JSONType(x)"), "{result}");
+    assert_eq!(
+        pg("SELECT jsonb '{}' ?& ARRAY['a', NULL]"),
+        "SELECT hasAll(JSONExtractKeys('{}'), ['a'])"
+    );
+}
+
+#[test]
+fn json_null_differs_from_sql_null_and_scalars_serialize_as_json_text() {
+    assert!(pg("SELECT jsonb_typeof(NULL::jsonb)").contains("JSONType(NULL)"));
+    assert_eq!(
+        pg("SELECT to_json(42), to_jsonb(true)"),
+        "SELECT toJSONString(42), toJSONString(TRUE)"
+    );
+}
+
+#[test]
+fn jsonb_scalars_have_one_subscript_while_json_scalars_have_none() {
+    assert_eq!(
+        pg("SELECT '42'::jsonb -> 0"),
+        "SELECT nullIf(JSONExtractRaw('42'), '')"
+    );
+    assert_eq!(
+        pg("SELECT 'true'::jsonb ->> -1"),
+        "SELECT JSONExtract(nullIf(JSONExtractRaw('true'), ''), 'Nullable(String)')"
+    );
+    assert!(pg("SELECT '42'::json -> 0").contains("arrayElementOrNull"));
+    assert!(pg("SELECT '42'::jsonb -> 1").contains("arrayElementOrNull"));
+}

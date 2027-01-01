@@ -1067,7 +1067,7 @@ mod strict_unsupported_regressions {
             ),
             (
                 "SELECT payload ->> 0 FROM events",
-                "SELECT JSONExtract(payload, 1, 'Nullable(String)') FROM events",
+                "SELECT JSONExtract(arrayElementOrNull(JSONExtractArrayRaw(payload), 1), 'Nullable(String)') FROM events",
             ),
             (
                 "SELECT payload #>> '{user,status}' FROM events",
