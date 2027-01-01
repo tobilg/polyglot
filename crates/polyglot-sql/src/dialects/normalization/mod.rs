@@ -3897,6 +3897,15 @@ pub(super) fn normalize(
                     // Handled inline below
                     Action::None // We'll handle it directly
                 }
+                Expression::BitwiseLeftShift(op) | Expression::BitwiseRightShift(op)
+                | Expression::BitwiseXor(op) | Expression::BitwiseAnd(op) | Expression::BitwiseOr(op)
+                    if source == DialectType::PostgreSQL && target == DialectType::ClickHouse =>
+                {
+                    if let Some(expr) = operators::postgres_bitwise_to_clickhouse(&e, op) {
+                        return Ok(expr);
+                    }
+                    Action::None
+                }
                 // Note: PostgreSQL ^ is now parsed as Power directly (not BitwiseXor).
                 // PostgreSQL # is parsed as BitwiseXor (which is correct).
                 Expression::Cbrt(_)
