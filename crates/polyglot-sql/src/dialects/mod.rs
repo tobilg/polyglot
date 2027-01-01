@@ -2571,6 +2571,10 @@ where
             f.this = transform_recursive(f.this, transform_fn)?;
             Expression::ArrayDistinct(f)
         }
+        Expression::Cardinality(mut f) => {
+            f.this = transform_recursive(f.this, transform_fn)?;
+            Expression::Cardinality(f)
+        }
         Expression::ArrayAppend(mut f) => {
             f.this = transform_recursive(f.this, transform_fn)?;
             f.expression = transform_recursive(f.expression, transform_fn)?;

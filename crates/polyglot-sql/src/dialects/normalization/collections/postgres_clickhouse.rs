@@ -76,6 +76,34 @@ fn concat(left: &Expression, right: &Expression) -> Expression {
 
 pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expression> {
     match e {
+        Expression::Eq(op)
+        | Expression::Neq(op)
+        | Expression::Lt(op)
+        | Expression::Lte(op)
+        | Expression::Gt(op)
+        | Expression::Gte(op) => {
+            let left = shape(&op.left, 0)?;
+            let right = shape(&op.right, 0)?;
+            if left == right || left.len().max(right.len()) <= 1 {
+                return None;
+            }
+            let mut cmp = op.clone();
+            cmp.left = comparison_key(cmp.left, left);
+            cmp.right = comparison_key(cmp.right, right);
+            Some(match e {
+                Expression::Eq(_) => Expression::Eq(cmp),
+                Expression::Neq(_) => Expression::Neq(cmp),
+                Expression::Lt(_) => Expression::Lt(cmp),
+                Expression::Lte(_) => Expression::Lte(cmp),
+                Expression::Gt(_) => Expression::Gt(cmp),
+                _ => Expression::Gte(cmp),
+            })
+        }
+        Expression::Cardinality(f) if null_array(&f.this) => Some(Expression::Null(Null)),
+        Expression::Cardinality(f) => Some(call(
+            "length",
+            vec![call("arrayFlatten", vec![f.this.clone()])],
+        )),
         Expression::ArrayAppend(f) => Some(push("arrayPushBack", &f.this, &f.expression)),
         Expression::ArrayPosition(f) if null_array(&f.this) => Some(Expression::Null(Null)),
         Expression::ArrayPosition(f) => Some(call(
@@ -87,10 +115,18 @@ pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expr
                 // The PostgreSQL reader has already swapped element and array.
                 ("ARRAY_PREPEND", [a, x]) => Some(push("arrayPushFront", a, x)),
                 ("ARRAY_CAT", [a, b]) => Some(concat(a, b)),
-                ("ARRAY_LENGTH", [a, dim]) if *dim == Expression::number(1) => Some(call(
-                    "nullIf",
-                    vec![call("length", vec![a.clone()]), Expression::number(0)],
-                )),
+                (name @ ("ARRAY_LENGTH" | "ARRAY_LOWER" | "ARRAY_UPPER"), [a, dim]) => {
+                    bound(name, a, dim)
+                }
+                ("ARRAY_NDIMS", [a]) if null_array(a) => Some(Expression::Null(Null)),
+                ("ARRAY_NDIMS", [a]) => {
+                    let dims = shape(a, 0)?;
+                    Some(if dims.is_empty() || dims.contains(&0) {
+                        Expression::Null(Null)
+                    } else {
+                        Expression::number(dims.len() as i64)
+                    })
+                }
                 ("ARRAY_POSITIONS", [a, x]) => positions(a, x),
                 ("ARRAY_REPLACE", [a, x, y]) => replace(a, x, y),
                 _ => None,
@@ -114,7 +150,8 @@ pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expr
             };
             if matches!(
                 element_type.as_ref(),
-                DataType::Decimal { .. }
+                DataType::Array { .. }
+                    | DataType::Decimal { .. }
                     | DataType::Char { .. }
                     | DataType::VarChar {
                         length: Some(_),
@@ -130,7 +167,19 @@ pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expr
                 return None;
             };
             let mut cast = c.clone();
-            cast.this = parse_array(input)?;
+            let mut rest = input.as_str();
+            cast.this = parse_array(&mut rest, 0)?;
+            if !rest.trim_ascii().is_empty() {
+                return None;
+            }
+            // PostgreSQL uses the same type for all ranks. ClickHouse needs one
+            // Array wrapper per dimension, with Nullable on the leaves only.
+            for _ in 1..shape(&cast.this, 0)?.len() {
+                cast.to = DataType::Array {
+                    element_type: Box::new(cast.to),
+                    dimension: None,
+                };
+            }
             cast.double_colon_syntax = false;
             Some(Expression::Cast(cast))
         }
@@ -198,28 +247,136 @@ fn replace(a: &Expression, x: &Expression, y: &Expression) -> Option<Expression>
     Some(call("arrayMap", vec![lambda, a.clone()]))
 }
 
-// Restrict this conversion to one-dimensional literals without quoted or
-// escaped elements. Let the explicit cast determine each element's type.
-fn parse_array(input: &str) -> Option<Expression> {
-    let inner = input.trim().strip_prefix('{')?.strip_suffix('}')?;
-    if inner.contains(['{', '}', '"', '\\']) {
+// PostgreSQL supports up to six dimensions. Only infer rank from a
+// rectangular constructor with scalar literals. A column can itself be an array.
+const MAX_DIMS: usize = 6;
+
+fn shape(e: &Expression, depth: usize) -> Option<Vec<usize>> {
+    let a = match e {
+        Expression::ArrayFunc(a) if depth < MAX_DIMS => a,
+        Expression::Cast(c)
+            if depth == 0
+                && matches!(c.to, DataType::Array { .. })
+                && matches!(c.this, Expression::ArrayFunc(_)) =>
+        {
+            return shape(&c.this, depth)
+        }
+        Expression::Literal(_) | Expression::Boolean(_) | Expression::Null(_) if depth > 0 => {
+            return Some(Vec::new())
+        }
+        _ => return None,
+    };
+    let mut dims = vec![a.expressions.len()];
+    if let Some((first, rest)) = a.expressions.split_first() {
+        let inner = shape(first, depth + 1)?;
+        for item in rest {
+            if shape(item, depth + 1)? != inner {
+                return None;
+            }
+        }
+        dims.extend(inner);
+    } else if depth != 0 {
         return None;
     }
-    if inner.trim().is_empty() {
-        return Some(array(vec![]));
+    Some(dims)
+}
+
+// PostgreSQL compares elements in row-major order first. Only if the
+// elements tie does it compare the number and sizes of the dimensions.
+fn comparison_key(a: Expression, dimensions: Vec<usize>) -> Expression {
+    let mut shape = vec![Expression::number(dimensions.len() as i64)];
+    shape.extend(dimensions.into_iter().map(|d| Expression::number(d as i64)));
+    call("tuple", vec![call("arrayFlatten", vec![a]), array(shape)])
+}
+
+fn bound(name: &str, a: &Expression, dim: &Expression) -> Option<Expression> {
+    if null_array(a) || matches!(dim, Expression::Null(_)) {
+        return Some(Expression::Null(Null));
     }
-    let mut items = Vec::new();
-    for item in inner.split(',').map(str::trim) {
-        if item.is_empty() {
-            return None;
+    let Expression::Literal(lit) = dim else {
+        return None;
+    };
+    let Literal::Number(n) = lit.as_ref() else {
+        return None;
+    };
+    let n = n.parse::<usize>().ok()?;
+    let mut row = a.clone();
+    if n != 1 {
+        if n == 0 || n > shape(a, 0)?.len() {
+            return Some(Expression::Null(Null));
         }
-        items.push(if item.eq_ignore_ascii_case("null") {
-            Expression::Null(Null)
-        } else {
-            Expression::string(item)
-        });
+        for _ in 1..n {
+            row = call("arrayElement", vec![row, Expression::number(1)]);
+        }
     }
-    Some(array(items))
+    Some(if name == "ARRAY_LOWER" {
+        call(
+            "if",
+            vec![
+                call("empty", vec![row]),
+                Expression::Null(Null),
+                Expression::number(1),
+            ],
+        )
+    } else {
+        call(
+            "nullIf",
+            vec![call("length", vec![row]), Expression::number(0)],
+        )
+    })
+}
+
+// Parse the comma-delimited subset of PostgreSQL's array input grammar.
+// Explicit lower bounds and unquoted backslash escapes stay on the original path.
+fn parse_array(rest: &mut &str, depth: usize) -> Option<Expression> {
+    if depth >= MAX_DIMS {
+        return None;
+    }
+    *rest = rest
+        .trim_ascii_start()
+        .strip_prefix('{')?
+        .trim_ascii_start();
+    let mut items = Vec::new();
+    if let Some(end) = rest.strip_prefix('}') {
+        *rest = end;
+        return Some(array(items));
+    }
+    loop {
+        let item = if rest.starts_with('{') {
+            parse_array(rest, depth + 1)?
+        } else if let Some(quoted) = rest.strip_prefix('"') {
+            let mut chars = quoted.chars();
+            let mut text = String::new();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => text.push(chars.next()?),
+                    c => text.push(c),
+                }
+            }
+            *rest = chars.as_str();
+            Expression::string(text)
+        } else {
+            let (item, tail) = rest.split_at(rest.find([',', '}'])?);
+            *rest = tail;
+            let item = item.trim_ascii();
+            if item.is_empty() || item.contains(['{', '"', '\\']) {
+                return None;
+            }
+            if item.eq_ignore_ascii_case("null") {
+                Expression::Null(Null)
+            } else {
+                Expression::string(item)
+            }
+        };
+        items.push(item);
+        *rest = rest.trim_ascii_start();
+        if let Some(end) = rest.strip_prefix('}') {
+            *rest = end;
+            return Some(array(items));
+        }
+        *rest = rest.strip_prefix(',')?.trim_ascii_start();
+    }
 }
 
 // arrayExists and arrayAll collapse NULL to false. Folding nullable OR/AND
