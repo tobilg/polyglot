@@ -106,6 +106,9 @@ pub(super) fn normalize(
         {
             return Ok(e);
         }
+        if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            operators::normalize_postgres_row_predicate(&mut e);
+        }
         let e = if matches!(source, DialectType::Vertica) && !matches!(target, DialectType::Vertica)
         {
             vertica::normalize_from_vertica(e, target)?
