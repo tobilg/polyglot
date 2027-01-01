@@ -2002,6 +2002,61 @@ fn canonical_integer_type(data_type: &DataType) -> Option<(u8, DataType)> {
     }
 }
 
+// The general type annotator can coerce an unknown input to the type of a
+// sibling. Only use it to bind simple, independently typed projections here.
+pub(super) fn resolve_postgres_division_columns(expr: &mut Expression) {
+    use crate::traversal::ExpressionWalk;
+    if !expr.contains(|e| matches!(e, Expression::Div(_)))
+        || !expr.contains(|e| matches!(e, Expression::Column(_)))
+        || !expr.contains(|e| matches!(e, Expression::Subquery(_)))
+    {
+        return;
+    }
+    let unproven = expr.contains(|e| {
+        let Expression::Subquery(q) = e else {
+            return false;
+        };
+        let Expression::Select(select) = &q.this else {
+            return true;
+        };
+        select.expressions.iter().any(|value| {
+            let value = match value {
+                Expression::Alias(alias) => &alias.this,
+                other => other,
+            };
+            match value {
+                Expression::Cast(_) => false,
+                Expression::Literal(lit) => {
+                    matches!(lit.as_ref(), Literal::Number(n) if n.parse::<i64>().is_err())
+                }
+                _ => true,
+            }
+        })
+    });
+    if !unproven {
+        crate::optimizer::annotate_types(expr, None, Some(DialectType::PostgreSQL));
+    }
+}
+
+// PostgreSQL resolves the result type across all alternatives, including
+// unreachable ones. A bare NULL has no preferred type. An unresolved column
+// or a non-integer branch must prevent integer division.
+fn postgres_integer_alternatives<'a>(
+    values: impl Iterator<Item = &'a Expression>,
+) -> Option<(u8, DataType)> {
+    let mut widest: Option<(u8, DataType)> = None;
+    for value in values {
+        if matches!(value, Expression::Null(_)) {
+            continue;
+        }
+        let ty = expression_integer_type(value, DialectType::PostgreSQL)?;
+        if widest.as_ref().is_none_or(|current| ty.0 > current.0) {
+            widest = Some(ty);
+        }
+    }
+    widest
+}
+
 fn expression_integer_type(expression: &Expression, source: DialectType) -> Option<(u8, DataType)> {
     match expression {
         Expression::Cast(cast) | Expression::TryCast(cast) | Expression::SafeCast(cast) => {
@@ -2022,6 +2077,35 @@ fn expression_integer_type(expression: &Expression, source: DialectType) -> Opti
             }
             _ => None,
         },
+        Expression::Abs(f) if source == DialectType::PostgreSQL => {
+            expression_integer_type(&f.this, source)
+        }
+        Expression::Coalesce(f) | Expression::Greatest(f) | Expression::Least(f)
+            if source == DialectType::PostgreSQL =>
+        {
+            postgres_integer_alternatives(f.expressions.iter())
+        }
+        Expression::Function(f)
+            if source == DialectType::PostgreSQL
+                && !f.quoted
+                && f.qualified_name.is_empty()
+                && (f.name.eq_ignore_ascii_case("GREATEST")
+                    || f.name.eq_ignore_ascii_case("LEAST")) =>
+        {
+            postgres_integer_alternatives(f.args.iter())
+        }
+        Expression::Case(c) if source == DialectType::PostgreSQL => postgres_integer_alternatives(
+            c.whens.iter().map(|(_, value)| value).chain(c.else_.iter()),
+        ),
+        Expression::Subquery(q) if source == DialectType::PostgreSQL => {
+            let Expression::Select(select) = &q.this else {
+                return None;
+            };
+            let [value] = select.expressions.as_slice() else {
+                return None;
+            };
+            expression_integer_type(value, source)
+        }
         Expression::Paren(paren) => expression_integer_type(&paren.this, source),
         Expression::Alias(alias) => expression_integer_type(&alias.this, source),
         Expression::Neg(unary) => expression_integer_type(&unary.this, source),
@@ -2144,8 +2228,11 @@ fn normalize_source_division_to_clickhouse(
     let left_kind = super::scalar::expression_numeric_kind(&division.left);
     let right_kind = super::scalar::expression_numeric_kind(&division.right);
 
-    if left_kind == super::scalar::NumericKind::Integer
-        && right_kind == super::scalar::NumericKind::Integer
+    // PostgreSQL also has type-preserving expressions whose generic numeric
+    // kind is unknown (e.g. ABS and CASE). Use the more precise width check.
+    if context.source == DialectType::PostgreSQL
+        || (left_kind == super::scalar::NumericKind::Integer
+            && right_kind == super::scalar::NumericKind::Integer)
     {
         if let (Some(left_type), Some(right_type)) = (
             expression_integer_type(&division.left, context.source),

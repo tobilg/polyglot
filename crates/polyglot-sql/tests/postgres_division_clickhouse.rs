@@ -1,0 +1,55 @@
+use polyglot_sql::{transpile, Dialect, DialectType, TranspileOptions, UnsupportedLevel};
+
+fn strict(sql: &str) -> polyglot_sql::Result<Vec<String>> {
+    Dialect::get(DialectType::PostgreSQL).transpile_with(
+        sql,
+        DialectType::ClickHouse,
+        TranspileOptions::default().with_unsupported_level(UnsupportedLevel::Raise),
+    )
+}
+
+#[test]
+fn infers_integer_results_before_lowering_division() {
+    for sql in [
+        "SELECT COALESCE(7, 0) / 2",
+        "SELECT COALESCE(NULL, 7) / 2",
+        "SELECT CASE WHEN true THEN -7 ELSE 8 END / 2",
+        "SELECT 7 / CASE WHEN false THEN 2 END",
+        "SELECT ABS(-7) / 2",
+        "SELECT (1 + ABS(-6)) / 2",
+        "SELECT GREATEST(7, 4) / LEAST(2, 5)",
+        "SELECT (SELECT 7) / 2",
+        "SELECT x / 2 FROM (SELECT 7 AS x) AS t",
+        "SELECT t.x / t.y FROM (SELECT 7 AS x, 2 AS y) AS t",
+    ] {
+        let result = strict(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(result[0].contains("intDiv("), "{sql}: {result:?}");
+    }
+}
+
+#[test]
+fn considers_all_alternatives_for_width() {
+    let out = strict("SELECT COALESCE(7, CAST(8 AS BIGINT)) / 2").unwrap();
+    assert!(out[0].contains("CAST(2 AS Nullable(Int64))"), "{out:?}");
+}
+
+#[test]
+fn never_guesses_integer_from_a_single_branch() {
+    for sql in [
+        "SELECT COALESCE(7, 0.5) / 2",
+        "SELECT COALESCE(x, 7) / 2 FROM t",
+        "SELECT COALESCE(NULL, NULL) / 2",
+        "SELECT 7 / ABS(-2.5)",
+        "SELECT CASE WHEN true THEN 7 ELSE 1.5 END / 2",
+        "SELECT 7 / CASE WHEN true THEN 2 ELSE x END FROM t",
+        "SELECT x / 2 FROM (SELECT 7.5 AS x) AS t",
+        "SELECT x / 2 FROM (SELECT 99999999999999999999 AS x) AS t",
+        "SELECT x / 2 FROM (SELECT unknown_fn() + 1 AS x) AS t",
+        "SELECT GREATEST(7, 4.5) / 2",
+        "SELECT x / 2 FROM (SELECT COALESCE(y, 7) AS x FROM t) AS u",
+    ] {
+        let out = transpile(sql, DialectType::PostgreSQL, DialectType::ClickHouse).unwrap();
+        assert!(!out[0].contains("intDiv("), "{sql}: {out:?}");
+        assert!(strict(sql).is_err(), "{sql}");
+    }
+}

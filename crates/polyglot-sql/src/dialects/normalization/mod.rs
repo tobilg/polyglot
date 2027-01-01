@@ -91,7 +91,10 @@ pub(super) fn normalize(
     } else {
         expr
     };
-    let expr = statements::normalize_root(expr, &context);
+    let mut expr = statements::normalize_root(expr, &context);
+    if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+        operators::resolve_postgres_division_columns(&mut expr);
+    }
 
     let expr = transform_recursive(expr, &|mut e| {
         if target == DialectType::DuckDB
