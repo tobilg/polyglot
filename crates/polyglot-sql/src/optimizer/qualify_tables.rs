@@ -31,7 +31,7 @@ pub struct QualifyTablesOptions {
     pub alias_unaliased_subqueries: bool,
     /// Prefix used for generated aliases.
     pub alias_prefix: String,
-    /// Whether to flatten parser-produced `SELECT * FROM (<set op>)` wrappers.
+    /// Whether to flatten `SELECT * FROM (<set op>)` wrappers.
     pub normalize_set_operation_subqueries: bool,
 }
 
@@ -877,10 +877,16 @@ mod tests {
 
     #[test]
     fn test_can_disable_set_operation_wrapper_normalization() {
-        let options = QualifyTablesOptions::new().with_normalize_set_operation_subqueries(false);
         let expr = parse(
-            "SELECT * FROM (SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1)",
+            "SELECT * FROM ((SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1))",
         );
+        let flattened = qualify_tables(expr.clone(), &QualifyTablesOptions::new());
+        assert_eq!(
+            gen(&flattened),
+            "SELECT * FROM (SELECT * FROM tab_1 AS tab_1) AS _0 UNION ALL SELECT * FROM (SELECT * FROM tab_1 AS tab_1) AS _1"
+        );
+
+        let options = QualifyTablesOptions::new().with_normalize_set_operation_subqueries(false);
         let qualified = qualify_tables(expr, &options);
         let sql = gen(&qualified);
 
