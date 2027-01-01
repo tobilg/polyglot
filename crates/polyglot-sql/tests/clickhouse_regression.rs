@@ -26,6 +26,23 @@ fn assert_clickhouse_normalized_roundtrip(sql: &str) {
 }
 
 #[test]
+fn clickhouse_casts_postgres_array_elements() {
+    let output = polyglot_sql::transpile(
+        "SELECT ARRAY[1, NULL, 3]::text[], 1::int",
+        DialectType::PostgreSQL,
+        DialectType::ClickHouse,
+    )
+    .unwrap();
+    assert_eq!(
+        output[0],
+        "SELECT CAST([1, NULL, 3] AS Array(Nullable(String))), 1::Nullable(Int32)"
+    );
+
+    let native = "SELECT [1, 2]::Array(UInt32)";
+    assert_eq!(normalize_clickhouse(native), native);
+}
+
+#[test]
 fn clickhouse_query_parameter_names_can_be_keywords() {
     use polyglot_sql::{expressions::ParameterStyle, Expression};
 
