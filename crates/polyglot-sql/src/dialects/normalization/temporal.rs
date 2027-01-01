@@ -1,3 +1,5 @@
+mod postgres_clickhouse;
+
 use super::operators::cast_expr;
 use super::postgres_interval::{
     self, DecomposeOutcome, ParsedInterval, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE,
@@ -4904,6 +4906,13 @@ pub(super) fn normalize_source_calendar(
     }
     fn add(a: Expression, b: Expression) -> Expression {
         Expression::Add(Box::new(BinaryOp::new(a, b)))
+    }
+    if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Expression::Function(f) = e {
+            if let Some(rewritten) = postgres_clickhouse::rewrite(f) {
+                return Ok(Some(rewritten));
+            }
+        }
     }
     let source = context.source;
     let target = context.target;
