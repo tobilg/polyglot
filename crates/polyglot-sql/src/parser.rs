@@ -2902,19 +2902,7 @@ impl Parser {
         };
 
         // Parse WINDOW clause (named windows)
-        // Only match WINDOW if followed by identifier AS ( (a real window definition)
-        // Otherwise "window" may be a table alias (e.g., SELECT * FROM foo window)
-        let windows = if self.check(TokenType::Window) && {
-            let next_pos = self.current + 1;
-            next_pos < self.tokens.len()
-                && (self.tokens[next_pos].token_type == TokenType::Var
-                    || self.tokens[next_pos].token_type == TokenType::Identifier)
-        } {
-            self.skip(); // consume WINDOW
-            Some(self.parse_named_windows()?)
-        } else {
-            None
-        };
+        let windows = self.parse_optional_named_windows()?;
 
         // QUALIFY can also appear after WINDOW clause (DuckDB)
         let qualify_after_window = if qualify.is_none() && self.match_token(TokenType::Qualify) {
@@ -12152,6 +12140,7 @@ impl Parser {
                     distribute_by: None,
                     sort_by: None,
                     cluster_by: None,
+                    windows: None,
                     by_name,
                     side,
                     kind,
@@ -12193,6 +12182,7 @@ impl Parser {
                     distribute_by: None,
                     sort_by: None,
                     cluster_by: None,
+                    windows: None,
                     by_name,
                     side,
                     kind,
@@ -12257,6 +12247,7 @@ impl Parser {
                     distribute_by: None,
                     sort_by: None,
                     cluster_by: None,
+                    windows: None,
                     by_name,
                     side,
                     kind,
@@ -12446,20 +12437,35 @@ impl Parser {
         Ok((by_name, strict, corresponding, on_columns))
     }
 
-    /// Parse DISTRIBUTE BY, CLUSTER BY, SORT BY, ORDER BY, LIMIT, OFFSET modifiers for set operations
+    /// Parse a WINDOW clause (named windows), if one starts here.
+    /// Only match WINDOW if followed by an identifier (a real window definition).
+    /// Otherwise "window" may be a table alias (e.g., SELECT * FROM foo window)
+    fn parse_optional_named_windows(&mut self) -> Result<Option<Vec<NamedWindow>>> {
+        let is_clause = self.check(TokenType::Window)
+            && self.tokens.get(self.current + 1).is_some_and(|next| {
+                matches!(next.token_type, TokenType::Var | TokenType::Identifier)
+            });
+        if !is_clause {
+            return Ok(None);
+        }
+        self.skip(); // consume WINDOW
+        self.parse_named_windows().map(Some)
+    }
+
+    /// Parse DISTRIBUTE BY, CLUSTER BY, SORT BY, ORDER BY, WINDOW, LIMIT, OFFSET modifiers for set operations
     fn parse_set_operation_modifiers(&mut self, expr: &mut Expression) -> Result<()> {
         // Parse DISTRIBUTE BY, CLUSTER BY and SORT BY (Hive/Spark)
-        let distribute_by = if self.match_keywords(&[TokenType::Distribute, TokenType::By]) {
+        let mut distribute_by = if self.match_keywords(&[TokenType::Distribute, TokenType::By]) {
             Some(self.parse_distribute_by()?)
         } else {
             None
         };
-        let cluster_by = if self.match_keywords(&[TokenType::Cluster, TokenType::By]) {
+        let mut cluster_by = if self.match_keywords(&[TokenType::Cluster, TokenType::By]) {
             Some(self.parse_cluster_by()?)
         } else {
             None
         };
-        let sort_by = if self.match_keywords(&[TokenType::Sort, TokenType::By]) {
+        let mut sort_by = if self.match_keywords(&[TokenType::Sort, TokenType::By]) {
             Some(self.parse_sort_by()?)
         } else {
             None
@@ -12473,6 +12479,9 @@ impl Parser {
             None
         };
 
+        // Parse WINDOW clause (Spark/Databricks) - comes after ORDER BY, before LIMIT
+        let windows = self.parse_optional_named_windows()?;
+
         let (limit, offset, fetch) = self.parse_row_limit_modifiers()?;
         let limit = limit
             .map(Limit::into_set_limit)
@@ -12482,14 +12491,50 @@ impl Parser {
         while let Expression::Annotated(annotated) = expr {
             expr = &mut annotated.this;
         }
-        let existing_limit = match &*expr {
-            Expression::Union(set) => set.limit.is_some(),
-            Expression::Intersect(set) => set.limit.is_some(),
-            Expression::Except(set) => set.limit.is_some(),
-            _ => false,
+        let (existing_limit, existing_offset) = match &*expr {
+            Expression::Union(set) => (set.limit.is_some(), set.offset.is_some()),
+            Expression::Intersect(set) => (set.limit.is_some(), set.offset.is_some()),
+            Expression::Except(set) => (set.limit.is_some(), set.offset.is_some()),
+            _ => (false, false),
         };
         if existing_limit && limit.is_some() {
             return Err(self.parse_error("Multiple LIMIT/FETCH clauses in the same query"));
+        }
+        // A bare last SELECT has read its row limit before the WINDOW clause.
+        if windows.is_some() && (existing_limit || existing_offset) {
+            return Err(self.parse_error("WINDOW clause after LIMIT or OFFSET in a set operation"));
+        }
+
+        // A bare last SELECT has read DISTRIBUTE BY, CLUSTER BY and SORT BY itself. Before a
+        // WINDOW clause of the set operation, they belong to the set operation as well.
+        if windows.is_some() {
+            // The set operation's ORDER BY is set here only when the last SELECT has read one.
+            let (right, order_read) = match &mut *expr {
+                Expression::Union(set) => (Some(&mut set.right), set.order_by.is_some()),
+                Expression::Intersect(set) => (Some(&mut set.right), set.order_by.is_some()),
+                Expression::Except(set) => (Some(&mut set.right), set.order_by.is_some()),
+                _ => (None, false),
+            };
+            if let Some(Expression::Select(select)) = right {
+                // Clauses split between the last SELECT and the set operation are repeated
+                // or out of order.
+                let read = order_read
+                    || select.distribute_by.is_some()
+                    || select.cluster_by.is_some()
+                    || select.sort_by.is_some();
+                let more = order_by.is_some()
+                    || distribute_by.is_some()
+                    || cluster_by.is_some()
+                    || sort_by.is_some();
+                if read && more {
+                    return Err(self.parse_error(
+                        "Repeated or misplaced clause before the WINDOW clause of a set operation",
+                    ));
+                }
+                distribute_by = distribute_by.or(select.distribute_by.take());
+                cluster_by = cluster_by.or(select.cluster_by.take());
+                sort_by = sort_by.or(select.sort_by.take());
+            }
         }
 
         // Apply modifiers to the outermost set operation
@@ -12498,6 +12543,7 @@ impl Parser {
                 union.distribute_by = distribute_by;
                 union.cluster_by = cluster_by;
                 union.sort_by = sort_by;
+                union.windows = windows;
                 if order_by.is_some() {
                     union.order_by = order_by;
                 }
@@ -12512,6 +12558,7 @@ impl Parser {
                 intersect.distribute_by = distribute_by;
                 intersect.cluster_by = cluster_by;
                 intersect.sort_by = sort_by;
+                intersect.windows = windows;
                 if order_by.is_some() {
                     intersect.order_by = order_by;
                 }
@@ -12526,6 +12573,7 @@ impl Parser {
                 except.distribute_by = distribute_by;
                 except.cluster_by = cluster_by;
                 except.sort_by = sort_by;
+                except.windows = windows;
                 if order_by.is_some() {
                     except.order_by = order_by;
                 }
@@ -64866,6 +64914,7 @@ impl Parser {
                 distribute_by: None,
                 sort_by: None,
                 cluster_by: None,
+                windows: None,
                 by_name,
                 side: None,
                 kind: None,
@@ -64885,6 +64934,7 @@ impl Parser {
                 distribute_by: None,
                 sort_by: None,
                 cluster_by: None,
+                windows: None,
                 by_name,
                 side: None,
                 kind: None,
@@ -64904,6 +64954,7 @@ impl Parser {
                 distribute_by: None,
                 sort_by: None,
                 cluster_by: None,
+                windows: None,
                 by_name,
                 side: None,
                 kind: None,

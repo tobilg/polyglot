@@ -195,6 +195,7 @@ fn build_deep_union_chain(depth: usize) -> Expression {
             distribute_by: None,
             sort_by: None,
             cluster_by: None,
+            windows: None,
             by_name: false,
             side: None,
             kind: None,

@@ -4638,6 +4638,7 @@ mod tests {
             distribute_by: None,
             sort_by: None,
             cluster_by: None,
+            windows: None,
         }));
         assert_eq!(annotator.annotate(&union), None);
     }
