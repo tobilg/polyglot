@@ -2117,6 +2117,22 @@ fn expression_integer_type(expression: &Expression, source: DialectType) -> Opti
             let right = expression_integer_type(&binary.right, source)?;
             Some(if left.0 >= right.0 { left } else { right })
         }
+        // The generic annotator binds derived columns but can assign the
+        // argument type to SIGN or the first input type to NULLIF. Those
+        // types are not proof of an integer result in PostgreSQL. Keep the
+        // widths attached by the bottom-up division and bitwise rewrites.
+        Expression::Column(_) | Expression::IntDiv(_) => {
+            expression.inferred_type().and_then(canonical_integer_type)
+        }
+        Expression::Function(f)
+            if matches!(
+                f.name.as_str(),
+                "bitAnd" | "bitOr" | "bitXor" | "bitShiftLeft" | "bitShiftRight"
+            ) =>
+        {
+            f.inferred_type.as_ref().and_then(canonical_integer_type)
+        }
+        _ if source == DialectType::PostgreSQL => None,
         _ => expression.inferred_type().and_then(canonical_integer_type),
     }
 }

@@ -47,9 +47,34 @@ fn never_guesses_integer_from_a_single_branch() {
         "SELECT x / 2 FROM (SELECT unknown_fn() + 1 AS x) AS t",
         "SELECT GREATEST(7, 4.5) / 2",
         "SELECT x / 2 FROM (SELECT COALESCE(y, 7) AS x FROM t) AS u",
+        "SELECT NULLIF(7, 0.5) / 2",
+        "SELECT NULLIF(x, 0.5) / 2 FROM (SELECT 7 AS x) AS t",
+        "SELECT SIGN(7) / 2",
+        "SELECT SIGN(7) / 2, t.x FROM (SELECT 1 AS x) AS t",
     ] {
         let out = transpile(sql, DialectType::PostgreSQL, DialectType::ClickHouse).unwrap();
         assert!(!out[0].contains("intDiv("), "{sql}: {out:?}");
         assert!(strict(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn preserves_types_proven_by_nested_rewrites() {
+    for sql in [
+        "SELECT 7 / (7 / 2)",
+        "SELECT 7 / 2 / 2",
+        "SELECT (SELECT 7 / 2) / 2",
+        "SELECT COALESCE(7 / 2, 1) / 2",
+        "SELECT ABS(-7 / 2) / 2",
+        "SELECT CASE WHEN true THEN 7 / 2 ELSE 0 END / 2",
+        "SELECT (x / 2) / 2 FROM (SELECT 7 AS x) AS t",
+    ] {
+        let out = strict(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(out[0].matches("intDiv(").count(), 2, "{sql}: {out:?}");
+    }
+    let out = strict("SELECT (7 & 3) / 2").unwrap();
+    assert!(
+        out[0].contains("intDiv(") && out[0].contains("bitAnd("),
+        "{out:?}"
+    );
 }
