@@ -28,6 +28,23 @@ pub(super) fn rewrite(f: &Function) -> Option<Expression> {
     let mut template = convert(mask, formatting)?;
     let mut value = value.clone();
     if formatting {
+        // The timestamp literal may already have become a second-precision
+        // DateTime cast. Recover its input before %f would print six zeroes.
+        if template.contains("%f") {
+            if let Expression::Cast(c) = &value {
+                let timestamp = matches!(
+                    c.to,
+                    DataType::Timestamp {
+                        precision: None,
+                        timezone: false
+                    }
+                ) || matches!(&c.to, DataType::Nullable { inner }
+                        if matches!(inner.as_ref(), DataType::Custom { name } if name == "DateTime"));
+                if timestamp {
+                    value = call("toDateTime64", vec![c.this.clone(), Expression::number(6)]);
+                }
+            }
+        }
         return Some(call(
             "formatDateTime",
             vec![value, Expression::string(template)],

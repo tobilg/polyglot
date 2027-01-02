@@ -49,3 +49,21 @@ fn decline_unmapped_masks_instead_of_partially_converting() {
         assert!(!pg(sql).contains("DateTime"), "{sql}");
     }
 }
+
+#[test]
+fn timestamp_microseconds_survive_formatting() {
+    for operand in [
+        "TIMESTAMP '2024-02-29 13:04:05.123456'",
+        "'2024-02-29 13:04:05.123456'::timestamp",
+    ] {
+        let sql = format!("SELECT to_char({operand}, 'SS.US')");
+        assert_eq!(
+            pg(&sql),
+            "SELECT formatDateTime(toDateTime64('2024-02-29 13:04:05.123456', 6), '%S.%f')"
+        );
+    }
+    assert_eq!(
+        pg("SELECT to_char(ts, 'US')"),
+        "SELECT formatDateTime(ts, '%f')"
+    );
+}
