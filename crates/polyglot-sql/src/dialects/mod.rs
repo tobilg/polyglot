@@ -517,13 +517,10 @@ pub trait DialectImpl {
     feature = "generate",
     feature = "semantic"
 ))]
-pub(crate) fn transform_data_type_recursive<F>(
+pub(crate) fn transform_data_type_recursive(
     dt: crate::expressions::DataType,
-    transform_fn: &F,
-) -> Result<crate::expressions::DataType>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
+    transform_fn: &TransformFn<'_>,
+) -> Result<crate::expressions::DataType> {
     use crate::expressions::DataType;
     // First, transform the outermost type through the expression system
     let dt_expr = transform_fn(Expression::DataType(dt))?;
@@ -882,6 +879,28 @@ pub fn transform_recursive<F>(expr: Expression, transform_fn: &F) -> Result<Expr
 where
     F: Fn(Expression) -> Result<Expression>,
 {
+    transform_recursive_dyn(expr, transform_fn)
+}
+
+/// Callback type of the recursive transformation helpers.
+///
+/// The helpers are large and are called with many distinct closures, so they take the
+/// callback as a trait object to be compiled once instead of once per closure type.
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+pub(crate) type TransformFn<'a> = dyn Fn(Expression) -> Result<Expression> + 'a;
+
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+fn transform_recursive_dyn(expr: Expression, transform_fn: &TransformFn<'_>) -> Result<Expression> {
     #[cfg(feature = "stacker")]
     {
         let red_zone = if cfg!(debug_assertions) {
@@ -905,10 +924,10 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_recursive_inner<F>(expr: Expression, transform_fn: &F) -> Result<Expression>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
+fn transform_recursive_inner(
+    expr: Expression,
+    transform_fn: &TransformFn<'_>,
+) -> Result<Expression> {
     // These are the shapes handled by the former explicit-stack fast path. Other
     // nodes retain the reference transformer's selective and wrapper-aware child
     // semantics even though all physical children are visible to traversal APIs.
@@ -1043,11 +1062,11 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_table_ref_recursive<F>(table: TableRef, transform_fn: &F) -> Result<TableRef>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
-    match transform_recursive(Expression::Table(Box::new(table)), transform_fn)? {
+fn transform_table_ref_recursive(
+    table: TableRef,
+    transform_fn: &TransformFn<'_>,
+) -> Result<TableRef> {
+    match transform_recursive_dyn(Expression::Table(Box::new(table)), transform_fn)? {
         Expression::Table(table) => Ok(*table),
         _ => Err(crate::error::Error::parse(
             "TableRef transformation returned non-table expression",
@@ -1065,11 +1084,8 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_from_recursive<F>(from: From, transform_fn: &F) -> Result<From>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
-    match transform_recursive(Expression::From(Box::new(from)), transform_fn)? {
+fn transform_from_recursive(from: From, transform_fn: &TransformFn<'_>) -> Result<From> {
+    match transform_recursive_dyn(Expression::From(Box::new(from)), transform_fn)? {
         Expression::From(from) => Ok(*from),
         _ => Err(crate::error::Error::parse(
             "FROM transformation returned non-FROM expression",
@@ -1087,28 +1103,25 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_join_recursive<F>(mut join: Join, transform_fn: &F) -> Result<Join>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
-    join.this = transform_recursive(join.this, transform_fn)?;
+fn transform_join_recursive(mut join: Join, transform_fn: &TransformFn<'_>) -> Result<Join> {
+    join.this = transform_recursive_dyn(join.this, transform_fn)?;
     if let Some(on) = join.on.take() {
-        join.on = Some(transform_recursive(on, transform_fn)?);
+        join.on = Some(transform_recursive_dyn(on, transform_fn)?);
     }
     if let Some(match_condition) = join.match_condition.take() {
-        join.match_condition = Some(transform_recursive(match_condition, transform_fn)?);
+        join.match_condition = Some(transform_recursive_dyn(match_condition, transform_fn)?);
     }
     if let Some(nearest) = join.nearest.take() {
         join.nearest = Some(crate::expressions::NearestJoin {
-            count: transform_recursive(nearest.count, transform_fn)?,
-            metric: transform_recursive(nearest.metric, transform_fn)?,
+            count: transform_recursive_dyn(nearest.count, transform_fn)?,
+            metric: transform_recursive_dyn(nearest.metric, transform_fn)?,
             ..nearest
         });
     }
     join.pivots = join
         .pivots
         .into_iter()
-        .map(|pivot| transform_recursive(pivot, transform_fn))
+        .map(|pivot| transform_recursive_dyn(pivot, transform_fn))
         .collect::<Result<Vec<_>>>()?;
 
     match transform_fn(Expression::Join(Box::new(join)))? {
@@ -1129,20 +1142,17 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_output_clause_recursive<F>(
+fn transform_output_clause_recursive(
     mut output: OutputClause,
-    transform_fn: &F,
-) -> Result<OutputClause>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
+    transform_fn: &TransformFn<'_>,
+) -> Result<OutputClause> {
     output.columns = output
         .columns
         .into_iter()
-        .map(|column| transform_recursive(column, transform_fn))
+        .map(|column| transform_recursive_dyn(column, transform_fn))
         .collect::<Result<Vec<_>>>()?;
     if let Some(into_table) = output.into_table.take() {
-        output.into_table = Some(transform_recursive(into_table, transform_fn)?);
+        output.into_table = Some(transform_recursive_dyn(into_table, transform_fn)?);
     }
     Ok(output)
 }
@@ -1153,20 +1163,17 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_with_recursive<F>(mut with: With, transform_fn: &F) -> Result<With>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
+fn transform_with_recursive(mut with: With, transform_fn: &TransformFn<'_>) -> Result<With> {
     with.ctes = with
         .ctes
         .into_iter()
         .map(|mut cte| {
-            cte.this = transform_recursive(cte.this, transform_fn)?;
+            cte.this = transform_recursive_dyn(cte.this, transform_fn)?;
             Ok(cte)
         })
         .collect::<Result<Vec<_>>>()?;
     if let Some(search) = with.search.take() {
-        with.search = Some(Box::new(transform_recursive(*search, transform_fn)?));
+        with.search = Some(Box::new(transform_recursive_dyn(*search, transform_fn)?));
     }
     Ok(with)
 }
@@ -1177,16 +1184,16 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_order_by_recursive<F>(mut order: OrderBy, transform_fn: &F) -> Result<OrderBy>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
+fn transform_order_by_recursive(
+    mut order: OrderBy,
+    transform_fn: &TransformFn<'_>,
+) -> Result<OrderBy> {
     order.expressions = order
         .expressions
         .into_iter()
         .map(|mut ordered| {
             let original = ordered.this.clone();
-            ordered.this = transform_recursive(ordered.this, transform_fn).unwrap_or(original);
+            ordered.this = transform_recursive_dyn(ordered.this, transform_fn).unwrap_or(original);
             match transform_fn(Expression::Ordered(Box::new(ordered.clone()))) {
                 Ok(Expression::Ordered(transformed)) => Ok(*transformed),
                 Ok(_) | Err(_) => Ok(ordered),
@@ -1205,10 +1212,7 @@ where
 // A failed transform inside a CTE must leave its original body intact. Copy
 // and discard that backup iteratively: derived Clone and Drop recurse through
 // the entire nested query without passing through transform_recursive.
-fn transform_cte_bodies<F>(with: &mut With, transform_fn: &F)
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
+fn transform_cte_bodies(with: &mut With, transform_fn: &TransformFn<'_>) {
     use crate::ast_children::for_each_child_mut;
 
     enum Task {
@@ -1247,7 +1251,7 @@ where
         }
         let original = originals.pop().expect("completed CTE body");
         let backup = copies.pop().expect("completed CTE backup");
-        match transform_recursive(original, transform_fn) {
+        match transform_recursive_dyn(original, transform_fn) {
             Ok(transformed) => {
                 cte.this = transformed;
                 let mut pending = vec![backup];
@@ -1268,34 +1272,34 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-fn transform_recursive_reference<F>(expr: Expression, transform_fn: &F) -> Result<Expression>
-where
-    F: Fn(Expression) -> Result<Expression>,
-{
+fn transform_recursive_reference(
+    expr: Expression,
+    transform_fn: &TransformFn<'_>,
+) -> Result<Expression> {
     use crate::expressions::BinaryOp;
 
     // Helper macro to recurse into AggFunc-based expressions (this, filter, order_by, having_max, limit).
     macro_rules! recurse_agg {
         ($variant:ident, $f:expr) => {{
             let mut f = $f;
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             if let Some(filter) = f.filter.take() {
-                f.filter = Some(transform_recursive(filter, transform_fn)?);
+                f.filter = Some(transform_recursive_dyn(filter, transform_fn)?);
             }
             for ord in &mut f.order_by {
-                ord.this = transform_recursive(
+                ord.this = transform_recursive_dyn(
                     std::mem::replace(&mut ord.this, Expression::Null(crate::expressions::Null)),
                     transform_fn,
                 )?;
             }
             if let Some((ref mut expr, _)) = f.having_max {
-                *expr = Box::new(transform_recursive(
+                *expr = Box::new(transform_recursive_dyn(
                     std::mem::replace(expr.as_mut(), Expression::Null(crate::expressions::Null)),
                     transform_fn,
                 )?);
             }
             if let Some(limit) = f.limit.take() {
-                f.limit = Some(Box::new(transform_recursive(*limit, transform_fn)?));
+                f.limit = Some(Box::new(transform_recursive_dyn(*limit, transform_fn)?));
             }
             Expression::$variant(f)
         }};
@@ -1304,8 +1308,8 @@ where
     // Helper macro to transform binary ops with Box<BinaryOp>
     macro_rules! transform_binary {
         ($variant:ident, $op:expr) => {{
-            let left = transform_recursive($op.left, transform_fn)?;
-            let right = transform_recursive($op.right, transform_fn)?;
+            let left = transform_recursive_dyn($op.left, transform_fn)?;
+            let right = transform_recursive_dyn($op.right, transform_fn)?;
             Expression::$variant(Box::new(BinaryOp {
                 left,
                 right,
@@ -1337,7 +1341,7 @@ where
         Expression::Select(mut select) => {
             select.query_hints = std::mem::take(&mut select.query_hints)
                 .into_iter()
-                .map(|hint| transform_recursive(hint, transform_fn))
+                .map(|hint| transform_recursive_dyn(hint, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(extension) = &mut select.vertica {
                 use crate::ast_children::AstNode;
@@ -1346,7 +1350,7 @@ where
                     if failure.is_none() {
                         let old =
                             std::mem::replace(child, Expression::Null(crate::expressions::Null));
-                        match transform_recursive(old, transform_fn) {
+                        match transform_recursive_dyn(old, transform_fn) {
                             Ok(new) => *child = new,
                             Err(error) => failure = Some(error),
                         }
@@ -1359,7 +1363,7 @@ where
             select.expressions = select
                 .expressions
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
 
             // Transform FROM clause
@@ -1367,7 +1371,7 @@ where
                 from.expressions = from
                     .expressions
                     .into_iter()
-                    .map(|e| transform_recursive(e, transform_fn))
+                    .map(|e| transform_recursive_dyn(e, transform_fn))
                     .collect::<Result<Vec<_>>>()?;
                 select.from = Some(from);
             }
@@ -1377,9 +1381,9 @@ where
                 .joins
                 .into_iter()
                 .map(|mut join| {
-                    join.this = transform_recursive(join.this, transform_fn)?;
+                    join.this = transform_recursive_dyn(join.this, transform_fn)?;
                     if let Some(on) = join.on.take() {
-                        join.on = Some(transform_recursive(on, transform_fn)?);
+                        join.on = Some(transform_recursive_dyn(on, transform_fn)?);
                     }
                     // Wrap join in Expression::Join to allow transform_fn to transform it
                     match transform_fn(Expression::Join(Box::new(join)))? {
@@ -1400,14 +1404,14 @@ where
                 .lateral_views
                 .into_iter()
                 .map(|mut lv| {
-                    lv.this = transform_recursive(lv.this, transform_fn)?;
+                    lv.this = transform_recursive_dyn(lv.this, transform_fn)?;
                     Ok(lv)
                 })
                 .collect::<Result<Vec<_>>>()?;
 
             // Transform WHERE clause
             if let Some(mut where_clause) = select.where_clause.take() {
-                where_clause.this = transform_recursive(where_clause.this, transform_fn)?;
+                where_clause.this = transform_recursive_dyn(where_clause.this, transform_fn)?;
                 select.where_clause = Some(where_clause);
             }
 
@@ -1416,14 +1420,14 @@ where
                 group_by.expressions = group_by
                     .expressions
                     .into_iter()
-                    .map(|e| transform_recursive(e, transform_fn))
+                    .map(|e| transform_recursive_dyn(e, transform_fn))
                     .collect::<Result<Vec<_>>>()?;
                 select.group_by = Some(group_by);
             }
 
             // Transform HAVING
             if let Some(mut having) = select.having.take() {
-                having.this = transform_recursive(having.this, transform_fn)?;
+                having.this = transform_recursive_dyn(having.this, transform_fn)?;
                 select.having = Some(having);
             }
 
@@ -1441,7 +1445,7 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this = transform_recursive_dyn(o.this, transform_fn).unwrap_or(original);
                         // Also apply transform to the Ordered wrapper itself (for NULLS FIRST etc.)
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => *transformed,
@@ -1460,7 +1464,8 @@ where
                         .map(|o| {
                             let mut o = o;
                             let original = o.this.clone();
-                            o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                            o.this =
+                                transform_recursive_dyn(o.this, transform_fn).unwrap_or(original);
                             match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                                 Ok(Expression::Ordered(transformed)) => *transformed,
                                 Ok(_) | Err(_) => o,
@@ -1472,7 +1477,7 @@ where
 
             // Transform QUALIFY
             if let Some(mut qual) = select.qualify.take() {
-                qual.this = transform_recursive(qual.this, transform_fn)?;
+                qual.this = transform_recursive_dyn(qual.this, transform_fn)?;
                 select.qualify = Some(qual);
             }
 
@@ -1482,7 +1487,7 @@ where
             f.args = f
                 .args
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             Expression::Function(f)
         }
@@ -1490,20 +1495,20 @@ where
             f.args = f
                 .args
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(filter) = f.filter {
-                f.filter = Some(transform_recursive(filter, transform_fn)?);
+                f.filter = Some(transform_recursive_dyn(filter, transform_fn)?);
             }
             Expression::AggregateFunction(f)
         }
         Expression::WindowFunction(mut wf) => {
-            wf.this = transform_recursive(wf.this, transform_fn)?;
+            wf.this = transform_recursive_dyn(wf.this, transform_fn)?;
             wf.over.partition_by = wf
                 .over
                 .partition_by
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             // Transform order_by items through Expression::Ordered wrapper
             wf.over.order_by = wf
@@ -1512,7 +1517,7 @@ where
                 .into_iter()
                 .map(|o| {
                     let mut o = o;
-                    o.this = transform_recursive(o.this, transform_fn)?;
+                    o.this = transform_recursive_dyn(o.this, transform_fn)?;
                     match transform_fn(Expression::Ordered(Box::new(o)))? {
                         Expression::Ordered(transformed) => Ok(*transformed),
                         _ => Err(crate::error::Error::parse(
@@ -1528,11 +1533,11 @@ where
             Expression::WindowFunction(wf)
         }
         Expression::Alias(mut a) => {
-            a.this = transform_recursive(a.this, transform_fn)?;
+            a.this = transform_recursive_dyn(a.this, transform_fn)?;
             Expression::Alias(a)
         }
         Expression::Cast(mut c) => {
-            c.this = transform_recursive(c.this, transform_fn)?;
+            c.this = transform_recursive_dyn(c.this, transform_fn)?;
             // Also transform the target data type (recursively for nested types like ARRAY<INT>, STRUCT<a INT>)
             c.to = transform_data_type_recursive(c.to, transform_fn)?;
             Expression::Cast(c)
@@ -1547,89 +1552,89 @@ where
         Expression::Lt(op) => transform_binary!(Lt, *op),
         Expression::Gt(op) => transform_binary!(Gt, *op),
         Expression::Paren(mut p) => {
-            p.this = transform_recursive(p.this, transform_fn)?;
+            p.this = transform_recursive_dyn(p.this, transform_fn)?;
             Expression::Paren(p)
         }
         Expression::Coalesce(mut f) => {
             f.expressions = f
                 .expressions
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             Expression::Coalesce(f)
         }
         Expression::IfNull(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::IfNull(f)
         }
         Expression::Nvl(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::Nvl(f)
         }
         Expression::In(mut i) => {
-            i.this = transform_recursive(i.this, transform_fn)?;
+            i.this = transform_recursive_dyn(i.this, transform_fn)?;
             i.expressions = i
                 .expressions
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(query) = i.query {
-                i.query = Some(transform_recursive(query, transform_fn)?);
+                i.query = Some(transform_recursive_dyn(query, transform_fn)?);
             }
             Expression::In(i)
         }
         Expression::Not(mut n) => {
-            n.this = transform_recursive(n.this, transform_fn)?;
+            n.this = transform_recursive_dyn(n.this, transform_fn)?;
             Expression::Not(n)
         }
         Expression::ArraySlice(mut s) => {
-            s.this = transform_recursive(s.this, transform_fn)?;
+            s.this = transform_recursive_dyn(s.this, transform_fn)?;
             if let Some(start) = s.start {
-                s.start = Some(transform_recursive(start, transform_fn)?);
+                s.start = Some(transform_recursive_dyn(start, transform_fn)?);
             }
             if let Some(end) = s.end {
-                s.end = Some(transform_recursive(end, transform_fn)?);
+                s.end = Some(transform_recursive_dyn(end, transform_fn)?);
             }
             Expression::ArraySlice(s)
         }
         Expression::Subscript(mut s) => {
-            s.this = transform_recursive(s.this, transform_fn)?;
-            s.index = transform_recursive(s.index, transform_fn)?;
+            s.this = transform_recursive_dyn(s.this, transform_fn)?;
+            s.index = transform_recursive_dyn(s.index, transform_fn)?;
             Expression::Subscript(s)
         }
         Expression::Array(mut a) => {
             a.expressions = a
                 .expressions
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             Expression::Array(a)
         }
         Expression::Struct(mut s) => {
             let mut new_fields = Vec::new();
             for (name, expr) in s.fields {
-                let transformed = transform_recursive(expr, transform_fn)?;
+                let transformed = transform_recursive_dyn(expr, transform_fn)?;
                 new_fields.push((name, transformed));
             }
             s.fields = new_fields;
             Expression::Struct(s)
         }
         Expression::NamedArgument(mut na) => {
-            na.value = transform_recursive(na.value, transform_fn)?;
+            na.value = transform_recursive_dyn(na.value, transform_fn)?;
             Expression::NamedArgument(na)
         }
         Expression::MapFunc(mut m) => {
             m.keys = m
                 .keys
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             m.values = m
                 .values
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             Expression::MapFunc(m)
         }
@@ -1637,92 +1642,92 @@ where
             a.expressions = a
                 .expressions
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             Expression::ArrayFunc(a)
         }
         Expression::Lambda(mut l) => {
-            l.body = transform_recursive(l.body, transform_fn)?;
+            l.body = transform_recursive_dyn(l.body, transform_fn)?;
             Expression::Lambda(l)
         }
         Expression::JsonExtract(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.path = transform_recursive(f.path, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.path = transform_recursive_dyn(f.path, transform_fn)?;
             Expression::JsonExtract(f)
         }
         Expression::JsonExtractScalar(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.path = transform_recursive(f.path, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.path = transform_recursive_dyn(f.path, transform_fn)?;
             Expression::JsonExtractScalar(f)
         }
 
         // ===== UnaryFunc-based expressions =====
         // These all have a single `this: Expression` child
         Expression::Length(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Length(f)
         }
         Expression::Upper(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Upper(f)
         }
         Expression::Lower(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Lower(f)
         }
         Expression::LTrim(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::LTrim(f)
         }
         Expression::RTrim(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::RTrim(f)
         }
         Expression::Reverse(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Reverse(f)
         }
         Expression::Abs(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Abs(f)
         }
         Expression::Ceil(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Ceil(f)
         }
         Expression::Floor(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Floor(f)
         }
         Expression::Sign(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Sign(f)
         }
         Expression::Sqrt(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Sqrt(f)
         }
         Expression::Cbrt(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Cbrt(f)
         }
         Expression::Ln(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Ln(f)
         }
         Expression::Log(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             if let Some(base) = f.base {
-                f.base = Some(transform_recursive(base, transform_fn)?);
+                f.base = Some(transform_recursive_dyn(base, transform_fn)?);
             }
             Expression::Log(f)
         }
         Expression::Exp(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Exp(f)
         }
         Expression::Date(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Date(f)
         }
         Expression::Stddev(f) => recurse_agg!(Stddev, f),
@@ -1731,104 +1736,104 @@ where
 
         // ===== BinaryFunc-based expressions =====
         Expression::ModFunc(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::ModFunc(f)
         }
         Expression::Power(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::Power(f)
         }
         Expression::MapFromArrays(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::MapFromArrays(f)
         }
         Expression::ElementAt(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::ElementAt(f)
         }
         Expression::MapContainsKey(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::MapContainsKey(f)
         }
         Expression::Left(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.length = transform_recursive(f.length, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.length = transform_recursive_dyn(f.length, transform_fn)?;
             Expression::Left(f)
         }
         Expression::Right(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.length = transform_recursive(f.length, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.length = transform_recursive_dyn(f.length, transform_fn)?;
             Expression::Right(f)
         }
         Expression::Repeat(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.times = transform_recursive(f.times, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.times = transform_recursive_dyn(f.times, transform_fn)?;
             Expression::Repeat(f)
         }
 
         // ===== Complex function expressions =====
         Expression::StrPosition(mut f) => {
-            f.this = Box::new(transform_recursive(*f.this, transform_fn)?);
+            f.this = Box::new(transform_recursive_dyn(*f.this, transform_fn)?);
             for arg in [&mut f.substr, &mut f.position, &mut f.occurrence] {
                 if let Some(value) = arg.take() {
-                    *arg = Some(Box::new(transform_recursive(*value, transform_fn)?));
+                    *arg = Some(Box::new(transform_recursive_dyn(*value, transform_fn)?));
                 }
             }
             Expression::StrPosition(f)
         }
         Expression::Substring(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.start = transform_recursive(f.start, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.start = transform_recursive_dyn(f.start, transform_fn)?;
             if let Some(len) = f.length {
-                f.length = Some(transform_recursive(len, transform_fn)?);
+                f.length = Some(transform_recursive_dyn(len, transform_fn)?);
             }
             Expression::Substring(f)
         }
         Expression::Replace(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.old = transform_recursive(f.old, transform_fn)?;
-            f.new = transform_recursive(f.new, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.old = transform_recursive_dyn(f.old, transform_fn)?;
+            f.new = transform_recursive_dyn(f.new, transform_fn)?;
             Expression::Replace(f)
         }
         Expression::ConcatWs(mut f) => {
-            f.separator = transform_recursive(f.separator, transform_fn)?;
+            f.separator = transform_recursive_dyn(f.separator, transform_fn)?;
             f.expressions = f
                 .expressions
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             Expression::ConcatWs(f)
         }
         Expression::Trim(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             if let Some(chars) = f.characters {
-                f.characters = Some(transform_recursive(chars, transform_fn)?);
+                f.characters = Some(transform_recursive_dyn(chars, transform_fn)?);
             }
             Expression::Trim(f)
         }
         Expression::Split(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.delimiter = transform_recursive(f.delimiter, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.delimiter = transform_recursive_dyn(f.delimiter, transform_fn)?;
             Expression::Split(f)
         }
         Expression::Lpad(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.length = transform_recursive(f.length, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.length = transform_recursive_dyn(f.length, transform_fn)?;
             if let Some(fill) = f.fill {
-                f.fill = Some(transform_recursive(fill, transform_fn)?);
+                f.fill = Some(transform_recursive_dyn(fill, transform_fn)?);
             }
             Expression::Lpad(f)
         }
         Expression::Rpad(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.length = transform_recursive(f.length, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.length = transform_recursive_dyn(f.length, transform_fn)?;
             if let Some(fill) = f.fill {
-                f.fill = Some(transform_recursive(fill, transform_fn)?);
+                f.fill = Some(transform_recursive_dyn(fill, transform_fn)?);
             }
             Expression::Rpad(f)
         }
@@ -1836,49 +1841,51 @@ where
         // ===== Conditional expressions =====
         Expression::Case(mut c) => {
             if let Some(operand) = c.operand {
-                c.operand = Some(transform_recursive(operand, transform_fn)?);
+                c.operand = Some(transform_recursive_dyn(operand, transform_fn)?);
             }
             c.whens = c
                 .whens
                 .into_iter()
                 .map(|(cond, then)| {
-                    let new_cond = transform_recursive(cond.clone(), transform_fn).unwrap_or(cond);
-                    let new_then = transform_recursive(then.clone(), transform_fn).unwrap_or(then);
+                    let new_cond =
+                        transform_recursive_dyn(cond.clone(), transform_fn).unwrap_or(cond);
+                    let new_then =
+                        transform_recursive_dyn(then.clone(), transform_fn).unwrap_or(then);
                     (new_cond, new_then)
                 })
                 .collect();
             if let Some(else_expr) = c.else_ {
-                c.else_ = Some(transform_recursive(else_expr, transform_fn)?);
+                c.else_ = Some(transform_recursive_dyn(else_expr, transform_fn)?);
             }
             Expression::Case(c)
         }
         Expression::IfFunc(mut f) => {
-            f.condition = transform_recursive(f.condition, transform_fn)?;
-            f.true_value = transform_recursive(f.true_value, transform_fn)?;
+            f.condition = transform_recursive_dyn(f.condition, transform_fn)?;
+            f.true_value = transform_recursive_dyn(f.true_value, transform_fn)?;
             if let Some(false_val) = f.false_value {
-                f.false_value = Some(transform_recursive(false_val, transform_fn)?);
+                f.false_value = Some(transform_recursive_dyn(false_val, transform_fn)?);
             }
             Expression::IfFunc(f)
         }
 
         // ===== Date/Time expressions =====
         Expression::DateAdd(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.interval = transform_recursive(f.interval, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.interval = transform_recursive_dyn(f.interval, transform_fn)?;
             Expression::DateAdd(f)
         }
         Expression::DateSub(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.interval = transform_recursive(f.interval, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.interval = transform_recursive_dyn(f.interval, transform_fn)?;
             Expression::DateSub(f)
         }
         Expression::DateDiff(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::DateDiff(f)
         }
         Expression::Extract(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Extract(f)
         }
 
@@ -1888,8 +1895,8 @@ where
                 .pairs
                 .into_iter()
                 .map(|(k, v)| {
-                    let new_k = transform_recursive(k, transform_fn)?;
-                    let new_v = transform_recursive(v, transform_fn)?;
+                    let new_k = transform_recursive_dyn(k, transform_fn)?;
+                    let new_v = transform_recursive_dyn(v, transform_fn)?;
                     Ok((new_k, new_v))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1898,27 +1905,27 @@ where
 
         // ===== Subquery expressions =====
         Expression::Subquery(mut s) => {
-            s.this = transform_recursive(s.this, transform_fn)?;
+            s.this = transform_recursive_dyn(s.this, transform_fn)?;
             if let Some(order_by) = s.order_by.take() {
                 s.order_by = Some(transform_order_by_recursive(order_by, transform_fn)?);
             }
             Expression::Subquery(s)
         }
         Expression::Exists(mut e) => {
-            e.this = transform_recursive(e.this, transform_fn)?;
+            e.this = transform_recursive_dyn(e.this, transform_fn)?;
             Expression::Exists(e)
         }
         Expression::Describe(mut d) => {
-            d.target = transform_recursive(d.target, transform_fn)?;
+            d.target = transform_recursive_dyn(d.target, transform_fn)?;
             Expression::Describe(d)
         }
 
         // ===== Set operations =====
         Expression::Union(mut u) => {
             let left = std::mem::replace(&mut u.left, Expression::Null(Null));
-            u.left = transform_recursive(left, transform_fn)?;
+            u.left = transform_recursive_dyn(left, transform_fn)?;
             let right = std::mem::replace(&mut u.right, Expression::Null(Null));
-            u.right = transform_recursive(right, transform_fn)?;
+            u.right = transform_recursive_dyn(right, transform_fn)?;
             if let Some(mut order) = u.order_by.take() {
                 order.expressions = order
                     .expressions
@@ -1926,7 +1933,7 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this = transform_recursive_dyn(o.this, transform_fn).unwrap_or(original);
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => *transformed,
                             Ok(_) | Err(_) => o,
@@ -1943,9 +1950,9 @@ where
         }
         Expression::Intersect(mut i) => {
             let left = std::mem::replace(&mut i.left, Expression::Null(Null));
-            i.left = transform_recursive(left, transform_fn)?;
+            i.left = transform_recursive_dyn(left, transform_fn)?;
             let right = std::mem::replace(&mut i.right, Expression::Null(Null));
-            i.right = transform_recursive(right, transform_fn)?;
+            i.right = transform_recursive_dyn(right, transform_fn)?;
             if let Some(mut order) = i.order_by.take() {
                 order.expressions = order
                     .expressions
@@ -1953,7 +1960,7 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this = transform_recursive_dyn(o.this, transform_fn).unwrap_or(original);
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => *transformed,
                             Ok(_) | Err(_) => o,
@@ -1970,9 +1977,9 @@ where
         }
         Expression::Except(mut e) => {
             let left = std::mem::replace(&mut e.left, Expression::Null(Null));
-            e.left = transform_recursive(left, transform_fn)?;
+            e.left = transform_recursive_dyn(left, transform_fn)?;
             let right = std::mem::replace(&mut e.right, Expression::Null(Null));
-            e.right = transform_recursive(right, transform_fn)?;
+            e.right = transform_recursive_dyn(right, transform_fn)?;
             if let Some(mut order) = e.order_by.take() {
                 order.expressions = order
                     .expressions
@@ -1980,7 +1987,7 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this = transform_recursive_dyn(o.this, transform_fn).unwrap_or(original);
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => *transformed,
                             Ok(_) | Err(_) => o,
@@ -2003,7 +2010,7 @@ where
             for row in ins.values {
                 let mut new_row = Vec::new();
                 for e in row {
-                    new_row.push(transform_recursive(e, transform_fn)?);
+                    new_row.push(transform_recursive_dyn(e, transform_fn)?);
                 }
                 new_values.push(new_row);
             }
@@ -2011,19 +2018,22 @@ where
 
             // Transform query (for INSERT ... SELECT)
             if let Some(query) = ins.query {
-                ins.query = Some(transform_recursive(query, transform_fn)?);
+                ins.query = Some(transform_recursive_dyn(query, transform_fn)?);
             }
 
             // Transform RETURNING clause
             let mut new_returning = Vec::new();
             for e in ins.returning {
-                new_returning.push(transform_recursive(e, transform_fn)?);
+                new_returning.push(transform_recursive_dyn(e, transform_fn)?);
             }
             ins.returning = new_returning;
 
             // Transform ON CONFLICT clause
             if let Some(on_conflict) = ins.on_conflict {
-                ins.on_conflict = Some(Box::new(transform_recursive(*on_conflict, transform_fn)?));
+                ins.on_conflict = Some(Box::new(transform_recursive_dyn(
+                    *on_conflict,
+                    transform_fn,
+                )?));
             }
 
             Expression::Insert(ins)
@@ -2044,7 +2054,7 @@ where
                 .set
                 .into_iter()
                 .map(|(id, val)| {
-                    let new_val = transform_recursive(val.clone(), transform_fn).unwrap_or(val);
+                    let new_val = transform_recursive_dyn(val.clone(), transform_fn).unwrap_or(val);
                     (id, new_val)
                 })
                 .collect();
@@ -2052,8 +2062,8 @@ where
                 .assignments
                 .into_iter()
                 .map(|mut assignment| {
-                    assignment.left = transform_recursive(assignment.left, transform_fn)?;
-                    assignment.right = transform_recursive(assignment.right, transform_fn)?;
+                    assignment.left = transform_recursive_dyn(assignment.left, transform_fn)?;
+                    assignment.right = transform_recursive_dyn(assignment.right, transform_fn)?;
                     Ok(assignment)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2066,13 +2076,13 @@ where
                 .map(|join| transform_join_recursive(join, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(mut where_clause) = upd.where_clause.take() {
-                where_clause.this = transform_recursive(where_clause.this, transform_fn)?;
+                where_clause.this = transform_recursive_dyn(where_clause.this, transform_fn)?;
                 upd.where_clause = Some(where_clause);
             }
             upd.returning = upd
                 .returning
                 .into_iter()
-                .map(|expr| transform_recursive(expr, transform_fn))
+                .map(|expr| transform_recursive_dyn(expr, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(output) = upd.output.take() {
                 upd.output = Some(transform_output_clause_recursive(output, transform_fn)?);
@@ -2081,7 +2091,7 @@ where
                 upd.with = Some(transform_with_recursive(with, transform_fn)?);
             }
             if let Some(limit) = upd.limit.take() {
-                upd.limit = Some(transform_recursive(limit, transform_fn)?);
+                upd.limit = Some(transform_recursive_dyn(limit, transform_fn)?);
             }
             if let Some(order_by) = upd.order_by.take() {
                 upd.order_by = Some(transform_order_by_recursive(order_by, transform_fn)?);
@@ -2096,7 +2106,7 @@ where
                 .map(|table| transform_table_ref_recursive(table, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(mut where_clause) = del.where_clause.take() {
-                where_clause.this = transform_recursive(where_clause.this, transform_fn)?;
+                where_clause.this = transform_recursive_dyn(where_clause.this, transform_fn)?;
                 del.where_clause = Some(where_clause);
             }
             if let Some(output) = del.output.take() {
@@ -2106,7 +2116,7 @@ where
                 del.with = Some(transform_with_recursive(with, transform_fn)?);
             }
             if let Some(limit) = del.limit.take() {
-                del.limit = Some(transform_recursive(limit, transform_fn)?);
+                del.limit = Some(transform_recursive_dyn(limit, transform_fn)?);
             }
             if let Some(order_by) = del.order_by.take() {
                 del.order_by = Some(transform_order_by_recursive(order_by, transform_fn)?);
@@ -2114,7 +2124,7 @@ where
             del.returning = del
                 .returning
                 .into_iter()
-                .map(|expr| transform_recursive(expr, transform_fn))
+                .map(|expr| transform_recursive_dyn(expr, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             del.tables = del
                 .tables
@@ -2135,51 +2145,51 @@ where
             Expression::With(w)
         }
         Expression::Cte(mut c) => {
-            c.this = transform_recursive(c.this, transform_fn)?;
+            c.this = transform_recursive_dyn(c.this, transform_fn)?;
             Expression::Cte(c)
         }
 
         // ===== Order expressions =====
         Expression::Ordered(mut o) => {
-            o.this = transform_recursive(o.this, transform_fn)?;
+            o.this = transform_recursive_dyn(o.this, transform_fn)?;
             Expression::Ordered(o)
         }
 
         // ===== Negation =====
         Expression::Neg(mut n) => {
-            n.this = transform_recursive(n.this, transform_fn)?;
+            n.this = transform_recursive_dyn(n.this, transform_fn)?;
             Expression::Neg(n)
         }
 
         // ===== Between =====
         Expression::Between(mut b) => {
-            b.this = transform_recursive(b.this, transform_fn)?;
-            b.low = transform_recursive(b.low, transform_fn)?;
-            b.high = transform_recursive(b.high, transform_fn)?;
+            b.this = transform_recursive_dyn(b.this, transform_fn)?;
+            b.low = transform_recursive_dyn(b.low, transform_fn)?;
+            b.high = transform_recursive_dyn(b.high, transform_fn)?;
             Expression::Between(b)
         }
         Expression::IsNull(mut i) => {
-            i.this = transform_recursive(i.this, transform_fn)?;
+            i.this = transform_recursive_dyn(i.this, transform_fn)?;
             Expression::IsNull(i)
         }
         Expression::IsTrue(mut i) => {
-            i.this = transform_recursive(i.this, transform_fn)?;
+            i.this = transform_recursive_dyn(i.this, transform_fn)?;
             Expression::IsTrue(i)
         }
         Expression::IsFalse(mut i) => {
-            i.this = transform_recursive(i.this, transform_fn)?;
+            i.this = transform_recursive_dyn(i.this, transform_fn)?;
             Expression::IsFalse(i)
         }
 
         // ===== Like expressions =====
         Expression::Like(mut l) => {
-            l.left = transform_recursive(l.left, transform_fn)?;
-            l.right = transform_recursive(l.right, transform_fn)?;
+            l.left = transform_recursive_dyn(l.left, transform_fn)?;
+            l.right = transform_recursive_dyn(l.right, transform_fn)?;
             Expression::Like(l)
         }
         Expression::ILike(mut l) => {
-            l.left = transform_recursive(l.left, transform_fn)?;
-            l.right = transform_recursive(l.right, transform_fn)?;
+            l.left = transform_recursive_dyn(l.left, transform_fn)?;
+            l.right = transform_recursive_dyn(l.right, transform_fn)?;
             Expression::ILike(l)
         }
 
@@ -2198,44 +2208,44 @@ where
 
         // ===== TryCast / SafeCast =====
         Expression::TryCast(mut c) => {
-            c.this = transform_recursive(c.this, transform_fn)?;
+            c.this = transform_recursive_dyn(c.this, transform_fn)?;
             c.to = transform_data_type_recursive(c.to, transform_fn)?;
             Expression::TryCast(c)
         }
         Expression::SafeCast(mut c) => {
-            c.this = transform_recursive(c.this, transform_fn)?;
+            c.this = transform_recursive_dyn(c.this, transform_fn)?;
             c.to = transform_data_type_recursive(c.to, transform_fn)?;
             Expression::SafeCast(c)
         }
 
         // ===== Misc =====
         Expression::Unnest(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             f.expressions = f
                 .expressions
                 .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
+                .map(|e| transform_recursive_dyn(e, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             Expression::Unnest(f)
         }
         Expression::Explode(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::Explode(f)
         }
         Expression::GroupConcat(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::GroupConcat(f)
         }
         Expression::StringAgg(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             if let Some(order_by) = f.order_by.take() {
                 f.order_by = Some(
                     order_by
                         .into_iter()
                         .map(|mut ordered| {
                             let original = ordered.this.clone();
-                            ordered.this =
-                                transform_recursive(ordered.this, transform_fn).unwrap_or(original);
+                            ordered.this = transform_recursive_dyn(ordered.this, transform_fn)
+                                .unwrap_or(original);
                             match transform_fn(Expression::Ordered(Box::new(ordered.clone()))) {
                                 Ok(Expression::Ordered(transformed)) => Ok(*transformed),
                                 Ok(_) | Err(_) => Ok(ordered),
@@ -2247,52 +2257,52 @@ where
             Expression::StringAgg(f)
         }
         Expression::ListAgg(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::ListAgg(f)
         }
         Expression::ArrayAgg(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::ArrayAgg(f)
         }
         Expression::ParseJson(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::ParseJson(f)
         }
         Expression::ToJson(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::ToJson(f)
         }
         Expression::JSONExtract(mut e) => {
-            e.this = Box::new(transform_recursive(*e.this, transform_fn)?);
-            e.expression = Box::new(transform_recursive(*e.expression, transform_fn)?);
+            e.this = Box::new(transform_recursive_dyn(*e.this, transform_fn)?);
+            e.expression = Box::new(transform_recursive_dyn(*e.expression, transform_fn)?);
             Expression::JSONExtract(e)
         }
         Expression::JSONExtractScalar(mut e) => {
-            e.this = Box::new(transform_recursive(*e.this, transform_fn)?);
-            e.expression = Box::new(transform_recursive(*e.expression, transform_fn)?);
+            e.this = Box::new(transform_recursive_dyn(*e.this, transform_fn)?);
+            e.expression = Box::new(transform_recursive_dyn(*e.expression, transform_fn)?);
             Expression::JSONExtractScalar(e)
         }
 
         // StrToTime: recurse into this
         Expression::StrToTime(mut e) => {
-            e.this = Box::new(transform_recursive(*e.this, transform_fn)?);
+            e.this = Box::new(transform_recursive_dyn(*e.this, transform_fn)?);
             Expression::StrToTime(e)
         }
 
         // UnixToTime: recurse into this
         Expression::UnixToTime(mut e) => {
-            e.this = Box::new(transform_recursive(*e.this, transform_fn)?);
+            e.this = Box::new(transform_recursive_dyn(*e.this, transform_fn)?);
             Expression::UnixToTime(e)
         }
 
         Expression::Upsert(mut upsert) => {
             upsert.table = transform_table_ref_recursive(upsert.table, transform_fn)?;
-            upsert.source = transform_recursive(upsert.source, transform_fn)?;
+            upsert.source = transform_recursive_dyn(upsert.source, transform_fn)?;
             if let Some(partition) = upsert.partition.take() {
-                upsert.partition = Some(transform_recursive(partition, transform_fn)?);
+                upsert.partition = Some(transform_recursive_dyn(partition, transform_fn)?);
             }
             if let Some(condition) = upsert.condition.take() {
-                upsert.condition = Some(transform_recursive(condition, transform_fn)?);
+                upsert.condition = Some(transform_recursive_dyn(condition, transform_fn)?);
             }
             Expression::Upsert(upsert)
         }
@@ -2301,10 +2311,10 @@ where
         Expression::CreateTable(mut ct) => {
             for col in &mut ct.columns {
                 if let Some(default_expr) = col.default.take() {
-                    col.default = Some(transform_recursive(default_expr, transform_fn)?);
+                    col.default = Some(transform_recursive_dyn(default_expr, transform_fn)?);
                 }
                 if let Some(on_update_expr) = col.on_update.take() {
-                    col.on_update = Some(transform_recursive(on_update_expr, transform_fn)?);
+                    col.on_update = Some(transform_recursive_dyn(on_update_expr, transform_fn)?);
                 }
                 // Note: Column data type transformations (INT -> INT64 for BigQuery, etc.)
                 // are NOT applied here because per-dialect transforms are designed for CAST/expression
@@ -2312,42 +2322,42 @@ where
                 // The DDL type mappings would need dedicated handling per source/target pair.
             }
             if let Some(as_select) = ct.as_select.take() {
-                ct.as_select = Some(transform_recursive(as_select, transform_fn)?);
+                ct.as_select = Some(transform_recursive_dyn(as_select, transform_fn)?);
             }
             Expression::CreateTable(ct)
         }
 
         // CreateView: recurse into the view body query
         Expression::CreateView(mut cv) => {
-            cv.query = transform_recursive(cv.query, transform_fn)?;
+            cv.query = transform_recursive_dyn(cv.query, transform_fn)?;
             Expression::CreateView(cv)
         }
 
         // CreateTask: recurse into the task body
         Expression::CreateTask(mut ct) => {
-            ct.body = transform_recursive(ct.body, transform_fn)?;
+            ct.body = transform_recursive_dyn(ct.body, transform_fn)?;
             Expression::CreateTask(ct)
         }
 
         // Prepare: recurse into the prepared statement body
         Expression::Prepare(mut prepare) => {
-            prepare.statement = transform_recursive(prepare.statement, transform_fn)?;
+            prepare.statement = transform_recursive_dyn(prepare.statement, transform_fn)?;
             Expression::Prepare(prepare)
         }
 
         // Execute: recurse into procedure/prepared name and argument values
         Expression::Execute(mut execute) => {
-            execute.this = transform_recursive(execute.this, transform_fn)?;
+            execute.this = transform_recursive_dyn(execute.this, transform_fn)?;
             execute.arguments = execute
                 .arguments
                 .into_iter()
-                .map(|argument| transform_recursive(argument, transform_fn))
+                .map(|argument| transform_recursive_dyn(argument, transform_fn))
                 .collect::<Result<Vec<_>>>()?;
             execute.parameters = execute
                 .parameters
                 .into_iter()
                 .map(|mut parameter| {
-                    parameter.value = transform_recursive(parameter.value, transform_fn)?;
+                    parameter.value = transform_recursive_dyn(parameter.value, transform_fn)?;
                     Ok(parameter)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2359,15 +2369,15 @@ where
             if let Some(body) = cp.body.take() {
                 cp.body = Some(match body {
                     FunctionBody::Expression(expr) => {
-                        FunctionBody::Expression(transform_recursive(expr, transform_fn)?)
+                        FunctionBody::Expression(transform_recursive_dyn(expr, transform_fn)?)
                     }
                     FunctionBody::Return(expr) => {
-                        FunctionBody::Return(transform_recursive(expr, transform_fn)?)
+                        FunctionBody::Return(transform_recursive_dyn(expr, transform_fn)?)
                     }
                     FunctionBody::Statements(stmts) => {
                         let transformed_stmts = stmts
                             .into_iter()
-                            .map(|s| transform_recursive(s, transform_fn))
+                            .map(|s| transform_recursive_dyn(s, transform_fn))
                             .collect::<Result<Vec<_>>>()?;
                         FunctionBody::Statements(transformed_stmts)
                     }
@@ -2382,15 +2392,15 @@ where
             if let Some(body) = cf.body.take() {
                 cf.body = Some(match body {
                     FunctionBody::Expression(expr) => {
-                        FunctionBody::Expression(transform_recursive(expr, transform_fn)?)
+                        FunctionBody::Expression(transform_recursive_dyn(expr, transform_fn)?)
                     }
                     FunctionBody::Return(expr) => {
-                        FunctionBody::Return(transform_recursive(expr, transform_fn)?)
+                        FunctionBody::Return(transform_recursive_dyn(expr, transform_fn)?)
                     }
                     FunctionBody::Statements(stmts) => {
                         let transformed_stmts = stmts
                             .into_iter()
-                            .map(|s| transform_recursive(s, transform_fn))
+                            .map(|s| transform_recursive_dyn(s, transform_fn))
                             .collect::<Result<Vec<_>>>()?;
                         FunctionBody::Statements(transformed_stmts)
                     }
@@ -2417,13 +2427,14 @@ where
         Expression::Table(mut t) => {
             if let Some(when) = t.when.take() {
                 let transformed =
-                    transform_recursive(Expression::HistoricalData(when), transform_fn)?;
+                    transform_recursive_dyn(Expression::HistoricalData(when), transform_fn)?;
                 if let Expression::HistoricalData(hd) = transformed {
                     t.when = Some(hd);
                 }
             }
             if let Some(changes) = t.changes.take() {
-                let transformed = transform_recursive(Expression::Changes(changes), transform_fn)?;
+                let transformed =
+                    transform_recursive_dyn(Expression::Changes(changes), transform_fn)?;
                 if let Expression::Changes(c) = transformed {
                     t.changes = Some(c);
                 }
@@ -2433,37 +2444,37 @@ where
 
         // HistoricalData (Snowflake time travel): recurse into expression
         Expression::HistoricalData(mut hd) => {
-            *hd.expression = transform_recursive(*hd.expression, transform_fn)?;
+            *hd.expression = transform_recursive_dyn(*hd.expression, transform_fn)?;
             Expression::HistoricalData(hd)
         }
 
         // Changes (Snowflake CHANGES clause): recurse into at_before and end
         Expression::Changes(mut c) => {
             if let Some(at_before) = c.at_before.take() {
-                c.at_before = Some(Box::new(transform_recursive(*at_before, transform_fn)?));
+                c.at_before = Some(Box::new(transform_recursive_dyn(*at_before, transform_fn)?));
             }
             if let Some(end) = c.end.take() {
-                c.end = Some(Box::new(transform_recursive(*end, transform_fn)?));
+                c.end = Some(Box::new(transform_recursive_dyn(*end, transform_fn)?));
             }
             Expression::Changes(c)
         }
 
         // TableArgument: TABLE(expr) or MODEL(expr)
         Expression::TableArgument(mut ta) => {
-            ta.this = transform_recursive(ta.this, transform_fn)?;
+            ta.this = transform_recursive_dyn(ta.this, transform_fn)?;
             Expression::TableArgument(ta)
         }
 
         // JoinedTable: (tbl1 JOIN tbl2 ON ...) - recurse into left and join tables
         Expression::JoinedTable(mut jt) => {
-            jt.left = transform_recursive(jt.left, transform_fn)?;
+            jt.left = transform_recursive_dyn(jt.left, transform_fn)?;
             jt.joins = jt
                 .joins
                 .into_iter()
                 .map(|mut join| {
-                    join.this = transform_recursive(join.this, transform_fn)?;
+                    join.this = transform_recursive_dyn(join.this, transform_fn)?;
                     if let Some(on) = join.on.take() {
-                        join.on = Some(transform_recursive(on, transform_fn)?);
+                        join.on = Some(transform_recursive_dyn(on, transform_fn)?);
                     }
                     match transform_fn(Expression::Join(Box::new(join)))? {
                         Expression::Join(j) => Ok(*j),
@@ -2481,7 +2492,7 @@ where
                 .lateral_views
                 .into_iter()
                 .map(|mut lv| {
-                    lv.this = transform_recursive(lv.this, transform_fn)?;
+                    lv.this = transform_recursive_dyn(lv.this, transform_fn)?;
                     Ok(lv)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2490,7 +2501,7 @@ where
 
         // Lateral: LATERAL func() - recurse into the function expression
         Expression::Lateral(mut lat) => {
-            *lat.this = transform_recursive(*lat.this, transform_fn)?;
+            *lat.this = transform_recursive_dyn(*lat.this, transform_fn)?;
             Expression::Lateral(lat)
         }
 
@@ -2503,7 +2514,7 @@ where
                 .into_iter()
                 .map(|mut o| {
                     let original = o.this.clone();
-                    o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                    o.this = transform_recursive_dyn(o.this, transform_fn).unwrap_or(original);
                     match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                         Ok(Expression::Ordered(transformed)) => *transformed,
                         Ok(_) | Err(_) => o,
@@ -2515,8 +2526,8 @@ where
 
         // Filter: recurse into both the aggregate and the filter condition
         Expression::Filter(mut f) => {
-            f.this = Box::new(transform_recursive(*f.this, transform_fn)?);
-            f.expression = Box::new(transform_recursive(*f.expression, transform_fn)?);
+            f.this = Box::new(transform_recursive_dyn(*f.this, transform_fn)?);
+            f.expression = Box::new(transform_recursive_dyn(*f.expression, transform_fn)?);
             Expression::Filter(f)
         }
 
@@ -2551,38 +2562,38 @@ where
         // Count has its own struct with an Option<Expression> `this` field
         Expression::Count(mut c) => {
             if let Some(this) = c.this.take() {
-                c.this = Some(transform_recursive(this, transform_fn)?);
+                c.this = Some(transform_recursive_dyn(this, transform_fn)?);
             }
             if let Some(filter) = c.filter.take() {
-                c.filter = Some(transform_recursive(filter, transform_fn)?);
+                c.filter = Some(transform_recursive_dyn(filter, transform_fn)?);
             }
             Expression::Count(c)
         }
 
         Expression::PipeOperator(mut pipe) => {
-            pipe.this = transform_recursive(pipe.this, transform_fn)?;
-            pipe.expression = transform_recursive(pipe.expression, transform_fn)?;
+            pipe.this = transform_recursive_dyn(pipe.this, transform_fn)?;
+            pipe.expression = transform_recursive_dyn(pipe.expression, transform_fn)?;
             Expression::PipeOperator(pipe)
         }
 
         // ArrayExcept/ArrayContains/ArrayDistinct: recurse into children
         Expression::ArrayExcept(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::ArrayExcept(f)
         }
         Expression::ArrayContains(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::ArrayContains(f)
         }
         Expression::ArrayDistinct(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
             Expression::ArrayDistinct(f)
         }
         Expression::ArrayPosition(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
+            f.this = transform_recursive_dyn(f.this, transform_fn)?;
+            f.expression = transform_recursive_dyn(f.expression, transform_fn)?;
             Expression::ArrayPosition(f)
         }
 
