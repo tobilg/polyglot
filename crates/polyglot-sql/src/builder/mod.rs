@@ -10,7 +10,7 @@
 //! The builder is organized around a few key concepts:
 //!
 //! - **Expression helpers** ([`col`], [`lit`], [`param`], [`placeholder`], [`star`], [`null`],
-//!   [`boolean`], [`func`], [`cast`], [`alias`], [`sql_expr`], [`condition`]) create
+//!   [`boolean`], [`func`], [`cast`], [`alias`], [`scalar`], [`sql_expr`], [`condition`]) create
 //!   leaf-level [`Expr`] values.
 //! - **Query starters** ([`select`], [`from`], [`delete`], [`insert_into`], [`update`])
 //!   return fluent builder structs ([`SelectBuilder`], [`DeleteBuilder`], etc.).
@@ -2219,6 +2219,28 @@ pub fn subquery_expr(expr: Expression, alias_name: &str) -> Expr {
     )
 }
 
+/// Wrap a query as a parenthesized scalar subquery without an alias.
+///
+/// Use this to place a query in expression position, such as a function argument
+/// or a comparison operand. Accepts a [`SelectBuilder`], a [`SetOpBuilder`], or an
+/// [`Expr`] holding a query.
+///
+/// # Examples
+///
+/// ```
+/// use polyglot_sql::builder::*;
+///
+/// let latest = select(["id"]).from("posts").order_by([col("id").desc()]).limit(1);
+/// let sql = func("COALESCE", [scalar(latest), lit(0)]).to_sql();
+/// assert_eq!(
+///     sql,
+///     "COALESCE((SELECT id FROM posts ORDER BY id DESC LIMIT 1), 0)"
+/// );
+/// ```
+pub fn scalar(query: impl Into<Expr>) -> Expr {
+    Expr(engine::subquery(query.into().0, None, true).expect("scalar subquery source is a query"))
+}
+
 // ---------------------------------------------------------------------------
 // SetOpBuilder
 // ---------------------------------------------------------------------------
@@ -3416,6 +3438,40 @@ mod tests {
             outer,
             "SELECT sub.id FROM (SELECT id, name FROM users WHERE active = TRUE) AS sub"
         );
+    }
+
+    #[test]
+    fn test_scalar_subquery_expression() {
+        let e = func(
+            "COALESCE",
+            [
+                scalar(select([lit(1)]).from("posts").limit(1)),
+                scalar(select(["id"]).from("a").union_all(select(["id"]).from("b"))),
+                lit(0),
+            ],
+        );
+        assert_eq!(
+            e.to_sql(),
+            "COALESCE((SELECT 1 FROM posts LIMIT 1), (SELECT id FROM a UNION ALL SELECT id FROM b), 0)"
+        );
+
+        let sql = select(["id"])
+            .from("ds")
+            .where_(
+                col("id").eq(scalar(
+                    select(["v.id"])
+                        .from_expr(table("summaries").alias("v"))
+                        .order_by([col("v.version").desc()])
+                        .limit(1),
+                )),
+            )
+            .to_sql();
+        assert_eq!(
+            sql,
+            "SELECT id FROM ds WHERE id = (SELECT v.id FROM summaries AS v ORDER BY v.version DESC LIMIT 1)"
+        );
+        let reparsed = Parser::parse_sql(&sql).unwrap().remove(0);
+        assert_eq!(Generator::sql(&reparsed).unwrap(), sql);
     }
 
     #[test]
