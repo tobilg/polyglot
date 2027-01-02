@@ -40,11 +40,28 @@ fn standard_cast_uses_the_same_postgres_width_as_double_colon() {
         let sql = format!("SELECT CAST('foo' AS {ty}) = 'f'");
         assert!(pg(&sql).contains("substringUTF8(CAST('foo' AS Nullable(String)), 1, 1)"));
         let roundtrip = transpile(&sql, DialectType::PostgreSQL, DialectType::PostgreSQL).unwrap();
-        assert!(roundtrip[0].contains("AS CHAR(1)"), "{roundtrip:?}");
+        assert!(roundtrip[0].contains("AS CHAR)"), "{roundtrip:?}");
     }
     assert!(pg("SELECT CAST('foo' AS CHAR(2)) = 'fo'").contains(", 1, 2)"));
     assert_eq!(
         pg("SELECT CAST('foo' AS BPCHAR) = 'foo'"),
         "SELECT trimRight(CAST('foo' AS Nullable(String))) = trimRight('foo')"
     );
+}
+
+#[test]
+fn default_width_is_local_to_clickhouse_comparisons() {
+    use DialectType::*;
+    for target in [PostgreSQL, MySQL, TSQL, Snowflake] {
+        let out = transpile(
+            "SELECT x::CHAR, CAST(x AS CHARACTER), CAST(x AS CHAR(1))",
+            PostgreSQL,
+            target,
+        )
+        .unwrap();
+        assert_eq!(out[0].matches("CHAR(1)").count(), 1, "{target:?}: {out:?}");
+    }
+    let ddl = "CREATE TABLE t (a CHAR, b CHAR, c BPCHAR)";
+    assert_eq!(transpile(ddl, PostgreSQL, PostgreSQL).unwrap()[0], ddl);
+    assert!(pg("SELECT CAST(x AS BPCHAR(2)) = 'ab'").contains(", 1, 2)"));
 }

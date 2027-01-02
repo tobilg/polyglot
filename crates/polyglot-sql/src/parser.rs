@@ -47068,13 +47068,11 @@ impl Parser {
                         };
                         return Ok(DataType::Custom { name });
                     }
-                    let length = if name != "BPCHAR"
-                        && self.config.dialect == Some(crate::DialectType::PostgreSQL)
-                    {
-                        Some(length.unwrap_or(1))
-                    } else {
-                        length
-                    };
+                    if name == "BPCHAR" && length.is_none() {
+                        return Ok(DataType::Custom {
+                            name: "BPCHAR".into(),
+                        });
+                    }
                     Ok(DataType::Char { length })
                 }
             }
@@ -48235,12 +48233,13 @@ impl Parser {
                         };
                         DataType::Custom { name }
                     } else if length.is_none()
-                        && name != "BPCHAR"
+                        && name == "BPCHAR"
                         && self.config.dialect == Some(crate::DialectType::PostgreSQL)
                     {
-                        // SQL CHAR defaults to one character. PostgreSQL's
-                        // unsized BPCHAR is blank-padded but has no length limit.
-                        DataType::Char { length: Some(1) }
+                        // Unlike unsized CHAR, BPCHAR has no implicit width.
+                        DataType::Custom {
+                            name: "BPCHAR".into(),
+                        }
                     } else {
                         DataType::Char { length }
                     }

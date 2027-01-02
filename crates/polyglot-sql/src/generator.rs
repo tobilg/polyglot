@@ -29411,6 +29411,15 @@ impl Generator {
     fn generate_data_type_inner(&mut self, dt: &DataType) -> Result<()> {
         use crate::dialects::DialectType;
 
+        // Keep PostgreSQL's unsized BPCHAR distinct through normalization.
+        // Other targets use their existing CHAR mapping.
+        if self.config.source_dialect == Some(DialectType::PostgreSQL)
+            && self.config.dialect != Some(DialectType::PostgreSQL)
+            && matches!(dt, DataType::Custom { name } if name == "BPCHAR")
+        {
+            return self.generate_data_type_inner(&DataType::Char { length: None });
+        }
+
         if self.config.dialect == Some(DialectType::Vertica) && self.generate_vertica_data_type(dt)
         {
             return Ok(());

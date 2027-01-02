@@ -6,7 +6,8 @@ fn call(name: &str, args: Vec<Expression>) -> Expression {
 }
 
 fn padded(e: &Expression) -> bool {
-    matches!(e,Expression::Cast(c) if matches!(c.to,DataType::Char{..}))
+    matches!(e, Expression::Cast(c) if matches!(c.to, DataType::Char { .. })
+        || matches!(&c.to, DataType::Custom { name } if name == "BPCHAR"))
 }
 
 fn compatible(e: &Expression) -> bool {
@@ -14,17 +15,17 @@ fn compatible(e: &Expression) -> bool {
 }
 
 fn trim(e: &Expression) -> Expression {
-    // The generator maps CHAR to String. Apply an explicit length before
+    // The generator maps CHAR to String. Apply the PostgreSQL width before
     // dropping trailing spaces, and count characters rather than bytes.
     let mut result = e.clone();
     if let Expression::Cast(c) = e {
-        if let DataType::Char { length: Some(n) } = c.to {
+        if let DataType::Char { length } = c.to {
             result = call(
                 "substringUTF8",
                 vec![
                     result,
                     Expression::number(1),
-                    Expression::number(i64::from(n)),
+                    Expression::number(i64::from(length.unwrap_or(1))),
                 ],
             );
         }
