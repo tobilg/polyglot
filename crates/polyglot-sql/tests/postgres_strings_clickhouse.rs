@@ -76,7 +76,7 @@ fn replacement_defaults_to_first_match_and_translates_backreferences() {
         pg(r"SELECT regexp_replace(s, '(a)', '\&-\1', 'gi')"),
         r"SELECT replaceRegexpAll(s, '(?i)(a)', '\\0-\\1')"
     );
-    for arg in ["2", "flags", "'gx'"] {
+    for arg in ["0", "flags", "'gx'"] {
         assert!(
             !pg(&format!("SELECT regexp_replace(s, 'a', 'x', {arg})")).contains("replaceRegexp")
         );
