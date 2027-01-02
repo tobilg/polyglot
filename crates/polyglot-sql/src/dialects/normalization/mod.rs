@@ -219,6 +219,12 @@ pub(super) fn normalize(
             }
         }
 
+        if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            if let Some(rewritten) = operators::postgres_char::rewrite(&e) {
+                return Ok(rewritten);
+            }
+        }
+
         // DuckDB canonicalizes `x IS NOT NULL` as prefix `NOT x IS NULL`.
         if matches!(source, DialectType::DuckDB) {
             if let Expression::IsNull(ref is_null) = e {

@@ -47052,7 +47052,10 @@ impl Parser {
                 Ok(DataType::Decimal { precision, scale })
             }
             "BOOLEAN" | "BOOL" => Ok(DataType::Boolean),
-            "CHAR" | "CHARACTER" | "NCHAR" => {
+            "CHAR" | "CHARACTER" | "NCHAR" | "BPCHAR"
+                if name != "BPCHAR"
+                    || self.config.dialect == Some(crate::DialectType::PostgreSQL) =>
+            {
                 let is_nchar = name == "NCHAR";
                 // SQL standard: CHARACTER LARGE OBJECT → CLOB/TEXT
                 if self.match_identifier("LARGE") && self.match_identifier("OBJECT") {
@@ -47111,6 +47114,11 @@ impl Parser {
                             "NCHAR".to_string()
                         };
                         return Ok(DataType::Custom { name });
+                    }
+                    if name == "BPCHAR" && length.is_none() {
+                        return Ok(DataType::Custom {
+                            name: "BPCHAR".into(),
+                        });
                     }
                     Ok(DataType::Char { length })
                 }
@@ -48271,6 +48279,14 @@ impl Parser {
                             "NCHAR".to_string()
                         };
                         DataType::Custom { name }
+                    } else if length.is_none()
+                        && name == "BPCHAR"
+                        && self.config.dialect == Some(crate::DialectType::PostgreSQL)
+                    {
+                        // Unlike unsized CHAR, BPCHAR has no implicit width.
+                        DataType::Custom {
+                            name: "BPCHAR".into(),
+                        }
                     } else {
                         DataType::Char { length }
                     }
