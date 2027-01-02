@@ -4908,6 +4908,14 @@ pub(super) fn normalize_source_calendar(
         Expression::Add(Box::new(BinaryOp::new(a, b)))
     }
     if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Some(rewritten) = postgres_clickhouse::local_time(e) {
+            return Ok(Some(rewritten));
+        }
+        if let Expression::Extract(f) = e {
+            if let Some(rewritten) = postgres_clickhouse::time_field(&f.field, &f.this) {
+                return Ok(Some(rewritten));
+            }
+        }
         if let Expression::Function(f) = e {
             if let Some(rewritten) = postgres_clickhouse::rewrite(f) {
                 return Ok(Some(rewritten));
