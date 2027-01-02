@@ -1059,23 +1059,23 @@ mod strict_unsupported_regressions {
         let cases = [
             (
                 "SELECT payload ->> 'status' FROM events",
-                "SELECT JSONExtract(payload, 'status', 'Nullable(String)') FROM events",
+                "SELECT JSONExtract(CAST(payload, 'Nullable(String)'), 'status', 'Nullable(String)') FROM events",
             ),
             (
                 "SELECT payload ->> '0' FROM events",
-                "SELECT JSONExtract(payload, '0', 'Nullable(String)') FROM events",
+                "SELECT JSONExtract(CAST(payload, 'Nullable(String)'), '0', 'Nullable(String)') FROM events",
             ),
             (
                 "SELECT payload ->> 0 FROM events",
-                "SELECT JSONExtract(payload, 1, 'Nullable(String)') FROM events",
+                "SELECT JSONExtract(arrayElementOrNull(JSONExtractArrayRaw(CAST(payload, 'Nullable(String)')), 1), 'Nullable(String)') FROM events",
             ),
             (
                 "SELECT payload #>> '{user,status}' FROM events",
-                "SELECT JSONExtract(payload, 'user', 'status', 'Nullable(String)') FROM events",
+                "SELECT JSONExtract(CAST(payload, 'Nullable(String)'), 'user', 'status', 'Nullable(String)') FROM events",
             ),
             (
                 "SELECT payload #>> '{users,0,status}' FROM events",
-                "SELECT JSONExtract(payload, 'users', 1, 'status', 'Nullable(String)') FROM events",
+                "SELECT JSONExtract(arrayFold((d, k, i) -> if(equals(JSONType(d), 'Array'), arrayElementOrNull(JSONExtractArrayRaw(d), i), nullIf(JSONExtractRaw(d, k), '')), array('users', '0', 'status'), array(0, 1, 0), CAST(payload, 'Nullable(String)')), 'Nullable(String)') FROM events",
             ),
             (
                 "SELECT JSON_EXTRACT_PATH_TEXT(payload, k1, k2) FROM events",

@@ -44142,6 +44142,28 @@ impl Parser {
     /// Parse a JSON path operand - just the immediate literal/identifier without any subscript processing
     /// This is used for JSON arrow operators (->, ->>) to get proper left-to-right associativity
     fn parse_json_path_operand(&mut self) -> Result<Expression> {
+        // PostgreSQL ARRAY[...] is a single path operand, not a column called
+        // ARRAY followed by a subscript. A cast on it or NULL binds before
+        // the arrow. Leave the next arrow for the enclosing left-to-right loop.
+        if self.config.dialect == Some(crate::dialects::DialectType::PostgreSQL)
+            && (self.check(TokenType::Null)
+                || (self.check_text_seq(&["ARRAY"]) && self.check_next(TokenType::LBracket)))
+        {
+            let mut path = self.parse_primary()?;
+            if self.match_token(TokenType::DColon) {
+                path = Expression::Cast(Box::new(Cast {
+                    this: path,
+                    to: self.parse_data_type_for_cast()?,
+                    trailing_comments: Vec::new(),
+                    double_colon_syntax: true,
+                    format: None,
+                    default: None,
+                    inferred_type: None,
+                }));
+            }
+            return Ok(path);
+        }
+
         // Negative number literal (e.g., -1)
         if self.check(TokenType::Dash) {
             let dash_pos = self.current;
