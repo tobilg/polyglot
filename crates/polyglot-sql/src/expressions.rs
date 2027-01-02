@@ -891,6 +891,8 @@ pub enum Expression {
     AtIndex(Box<AtIndex>),
     FromTimeZone(Box<FromTimeZone>),
     FormatPhrase(Box<FormatPhrase>),
+    TitlePhrase(Box<TitlePhrase>),
+    NamedPhrase(Box<NamedPhrase>),
     ForIn(Box<ForIn>),
     TimeUnit(Box<TimeUnit>),
     IntervalOp(Box<IntervalOp>),
@@ -2616,6 +2618,8 @@ impl Expression {
             Expression::AtIndex(_) => "at_index",
             Expression::FromTimeZone(_) => "from_time_zone",
             Expression::FormatPhrase(_) => "format_phrase",
+            Expression::TitlePhrase(_) => "title_phrase",
+            Expression::NamedPhrase(_) => "named_phrase",
             Expression::ForIn(_) => "for_in",
             Expression::TimeUnit(_) => "time_unit",
             Expression::IntervalOp(_) => "interval_op",
@@ -13859,6 +13863,22 @@ pub struct FromTimeZone {
 pub struct FormatPhrase {
     pub this: Box<Expression>,
     pub format: String,
+}
+
+/// Column heading override in Teradata: `expr (TITLE 'heading')`
+#[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(TS))]
+pub struct TitlePhrase {
+    pub this: Box<Expression>,
+    pub title: String,
+}
+
+/// Name assigned inside an expression in Teradata: `expr (NAMED name)`
+#[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(TS))]
+pub struct NamedPhrase {
+    pub this: Box<Expression>,
+    pub name: Identifier,
 }
 
 /// ForIn

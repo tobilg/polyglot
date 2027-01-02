@@ -4120,6 +4120,8 @@ impl Generator {
             Expression::ForeignKey(e) => self.generate_foreign_key(e),
             Expression::Format(e) => self.generate_format(e),
             Expression::FormatPhrase(e) => self.generate_format_phrase(e),
+            Expression::TitlePhrase(e) => self.generate_title_phrase(e),
+            Expression::NamedPhrase(e) => self.generate_named_phrase(e),
             Expression::FreespaceProperty(e) => self.generate_freespace_property(e),
             Expression::From(e) => self.generate_from(e),
             Expression::FromBase(e) => self.generate_from_base(e),
@@ -35712,6 +35714,28 @@ impl Generator {
         self.write(" '");
         self.write(&e.format);
         self.write("')");
+        Ok(())
+    }
+
+    fn generate_title_phrase(&mut self, e: &TitlePhrase) -> Result<()> {
+        // Teradata: expr (TITLE 'heading')
+        self.generate_expression(&e.this)?;
+        self.write(" (");
+        self.write_keyword("TITLE");
+        self.write(" '");
+        self.write(&e.title.replace('\'', "''"));
+        self.write("')");
+        Ok(())
+    }
+
+    fn generate_named_phrase(&mut self, e: &NamedPhrase) -> Result<()> {
+        // Teradata: expr (NAMED name)
+        self.generate_expression(&e.this)?;
+        self.write(" (");
+        self.write_keyword("NAMED");
+        self.write_space();
+        self.generate_identifier(&e.name)?;
+        self.write(")");
         Ok(())
     }
 

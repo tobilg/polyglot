@@ -10,7 +10,7 @@
 //! The builder is organized around a few key concepts:
 //!
 //! - **Expression helpers** ([`col`], [`lit`], [`param`], [`placeholder`], [`star`], [`null`],
-//!   [`boolean`], [`func`], [`cast`], [`alias`], [`sql_expr`], [`condition`]) create
+//!   [`boolean`], [`func`], [`cast`], [`alias`], [`scalar`], [`sql_expr`], [`condition`]) create
 //!   leaf-level [`Expr`] values.
 //! - **Query starters** ([`select`], [`from`], [`delete`], [`insert_into`], [`update`])
 //!   return fluent builder structs ([`SelectBuilder`], [`DeleteBuilder`], etc.).
@@ -148,6 +148,26 @@ fn builder_identifier(name: &str) -> Identifier {
         Identifier::new(name)
     } else {
         Identifier::quoted(name)
+    }
+}
+
+/// Fold `table AS alias` into the table reference itself, the shape the parser
+/// produces for an aliased join target.
+fn builder_join_source(source: Expression) -> Expression {
+    match source {
+        Expression::Alias(alias)
+            if alias.column_aliases.is_empty()
+                && matches!(&alias.this, Expression::Table(table) if table.alias.is_none()) =>
+        {
+            let Alias { this, alias, .. } = *alias;
+            let Expression::Table(mut table) = this else {
+                unreachable!("guard matched a table reference")
+            };
+            table.alias = Some(alias);
+            table.alias_explicit_as = true;
+            Expression::Table(table)
+        }
+        other => other,
     }
 }
 
@@ -1424,9 +1444,17 @@ impl SelectBuilder {
     }
 
     fn join_with_kind(self, table_name: &str, on: Option<Expr>, kind: JoinKind) -> Self {
+        self.join_source_with_kind(
+            Expression::Table(Box::new(builder_table_ref(table_name))),
+            on,
+            kind,
+        )
+    }
+
+    fn join_source_with_kind(self, source: Expression, on: Option<Expr>, kind: JoinKind) -> Self {
         let join = Join {
             kind,
-            this: Expression::Table(Box::new(builder_table_ref(table_name))),
+            this: builder_join_source(source),
             on: on.map(|expression| expression.0),
             using: Vec::new(),
             use_inner_keyword: false,
@@ -1502,6 +1530,49 @@ impl SelectBuilder {
     /// Add a `LEFT JOIN` clause with the given ON condition.
     pub fn left_join(self, table_name: &str, on: Expr) -> Self {
         self.join_with_kind(table_name, Some(on), JoinKind::Left)
+    }
+
+    /// Add an inner `JOIN` clause whose target is an arbitrary expression.
+    ///
+    /// Use this instead of [`SelectBuilder::join()`] when the joined source is not a
+    /// plain table name -- for example an aliased [`table()`] or a [`subquery()`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use polyglot_sql::builder::*;
+    ///
+    /// let sql = select(["r.id", "d.title"])
+    ///     .from_expr(table("resources").alias("r"))
+    ///     .join_expr(table("discussions").alias("d"), col("d.id").eq(col("r.key")))
+    ///     .to_sql();
+    /// assert_eq!(
+    ///     sql,
+    ///     "SELECT r.id, d.title FROM resources AS r JOIN discussions AS d ON d.id = r.key"
+    /// );
+    /// ```
+    pub fn join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Inner)
+    }
+
+    /// Add a `LEFT JOIN` clause whose target is an arbitrary expression.
+    pub fn left_join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Left)
+    }
+
+    /// Add a `RIGHT JOIN` clause whose target is an arbitrary expression.
+    pub fn right_join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Right)
+    }
+
+    /// Add a `FULL JOIN` clause whose target is an arbitrary expression.
+    pub fn full_join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Full)
+    }
+
+    /// Add a `CROSS JOIN` clause whose target is an arbitrary expression.
+    pub fn cross_join_expr(self, source: Expr) -> Self {
+        self.join_source_with_kind(source.0, None, JoinKind::Cross)
     }
 
     /// Add a predicate to the WHERE clause, combining repeated calls with `AND`.
@@ -1911,6 +1982,37 @@ impl InsertBuilder {
         })
     }
 
+    /// Add a MySQL-style `ON DUPLICATE KEY UPDATE` clause.
+    ///
+    /// Each `(column, value)` pair becomes one `column = value` assignment. Repeated
+    /// calls append further assignments to the same clause.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use polyglot_sql::builder::*;
+    ///
+    /// let sql = insert_into("counters")
+    ///     .columns(["id", "hits"])
+    ///     .values([lit(1), lit(1)])
+    ///     .on_duplicate_key_update(vec![("hits", col("hits").add(lit(1)))])
+    ///     .to_sql();
+    /// assert_eq!(
+    ///     sql,
+    ///     "INSERT INTO counters (id, hits) VALUES (1, 1) ON DUPLICATE KEY UPDATE hits = hits + 1"
+    /// );
+    /// ```
+    pub fn on_duplicate_key_update(self, assignments: Vec<(&str, Expr)>) -> Self {
+        let assignments = assignments
+            .into_iter()
+            .map(|(column, value)| (builder_identifier(column), value.0))
+            .collect();
+        self.edit(|expression| {
+            engine::append_insert_on_duplicate_key_update(expression, assignments)
+                .expect("insert builder accepts ON DUPLICATE KEY UPDATE clauses")
+        })
+    }
+
     /// Consume this builder and produce the final [`Expression::Insert`] AST node.
     pub fn build(self) -> Expression {
         Expression::Insert(Box::new(self.insert))
@@ -2146,6 +2248,28 @@ pub fn subquery_expr(expr: Expression, alias_name: &str) -> Expr {
         engine::subquery(expr, Some(builder_identifier(alias_name)), true)
             .expect("subquery builder source is a query"),
     )
+}
+
+/// Wrap a query as a parenthesized scalar subquery without an alias.
+///
+/// Use this to place a query in expression position, such as a function argument
+/// or a comparison operand. Accepts a [`SelectBuilder`], a [`SetOpBuilder`], or an
+/// [`Expr`] holding a query.
+///
+/// # Examples
+///
+/// ```
+/// use polyglot_sql::builder::*;
+///
+/// let latest = select(["id"]).from("posts").order_by([col("id").desc()]).limit(1);
+/// let sql = func("COALESCE", [scalar(latest), lit(0)]).to_sql();
+/// assert_eq!(
+///     sql,
+///     "COALESCE((SELECT id FROM posts ORDER BY id DESC LIMIT 1), 0)"
+/// );
+/// ```
+pub fn scalar(query: impl Into<Expr>) -> Expr {
+    Expr(engine::subquery(query.into().0, None, true).expect("scalar subquery source is a query"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2908,6 +3032,49 @@ mod tests {
     }
 
     #[test]
+    fn test_insert_on_duplicate_key_update() {
+        let sql = "INSERT INTO tenantdb.search_projection_state (tenant_id, updated_at) \
+                   VALUES (:tenant_id, NOW()) ON DUPLICATE KEY UPDATE \
+                   tenant_id = VALUES(tenant_id), updated_at = NOW()";
+        let built = insert_into("tenantdb.search_projection_state")
+            .columns(["tenant_id", "updated_at"])
+            .values([param("tenant_id"), func("NOW", [])])
+            .on_duplicate_key_update(vec![("tenant_id", func("VALUES", [col("tenant_id")]))])
+            .on_duplicate_key_update(vec![("updated_at", func("NOW", []))]);
+        assert_eq!(built.to_sql(), sql);
+
+        let query = insert_into("t")
+            .columns(["a"])
+            .query(select(["a"]).from("s"))
+            .on_duplicate_key_update(vec![("a", col("s.a"))])
+            .to_sql();
+        assert_eq!(
+            query,
+            "INSERT INTO t (a) SELECT a FROM s ON DUPLICATE KEY UPDATE a = s.a"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "dialect-tidb")]
+    fn test_insert_on_duplicate_key_update_matches_parsed_ast() {
+        let sql = "INSERT INTO `job queue` (`job id`) VALUES (?) \
+                   ON DUPLICATE KEY UPDATE `job id` = VALUES(`job id`)";
+        let built = insert_into("job queue")
+            .columns(["job id"])
+            .values([placeholder()])
+            .on_duplicate_key_update(vec![("job id", func("VALUES", [col("job id")]))])
+            .build();
+        for dialect in [DialectType::TiDB, DialectType::MySQL] {
+            assert_eq!(crate::generate(&built, dialect).unwrap(), sql);
+        }
+        let parsed = crate::parse(sql, DialectType::TiDB).unwrap().remove(0);
+        let (Expression::Insert(built), Expression::Insert(parsed)) = (built, parsed) else {
+            panic!("expected INSERT");
+        };
+        assert_eq!(built.on_conflict, parsed.on_conflict);
+    }
+
+    #[test]
     fn test_insert_select() {
         let sql = insert_into("archive")
             .columns(["id", "name"])
@@ -3348,6 +3515,40 @@ mod tests {
     }
 
     #[test]
+    fn test_scalar_subquery_expression() {
+        let e = func(
+            "COALESCE",
+            [
+                scalar(select([lit(1)]).from("posts").limit(1)),
+                scalar(select(["id"]).from("a").union_all(select(["id"]).from("b"))),
+                lit(0),
+            ],
+        );
+        assert_eq!(
+            e.to_sql(),
+            "COALESCE((SELECT 1 FROM posts LIMIT 1), (SELECT id FROM a UNION ALL SELECT id FROM b), 0)"
+        );
+
+        let sql = select(["id"])
+            .from("ds")
+            .where_(
+                col("id").eq(scalar(
+                    select(["v.id"])
+                        .from_expr(table("summaries").alias("v"))
+                        .order_by([col("v.version").desc()])
+                        .limit(1),
+                )),
+            )
+            .to_sql();
+        assert_eq!(
+            sql,
+            "SELECT id FROM ds WHERE id = (SELECT v.id FROM summaries AS v ORDER BY v.version DESC LIMIT 1)"
+        );
+        let reparsed = Parser::parse_sql(&sql).unwrap().remove(0);
+        assert_eq!(Generator::sql(&reparsed).unwrap(), sql);
+    }
+
+    #[test]
     fn test_subquery_in_join() {
         let inner = select([col("user_id"), func("SUM", [col("amount")]).alias("total")])
             .from("orders")
@@ -3416,6 +3617,58 @@ mod tests {
             .qualify(col("rn").eq(lit(1)))
             .to_sql();
         assert_eq!(sql, "SELECT id, name FROM users QUALIFY rn = 1");
+    }
+
+    #[test]
+    fn test_join_expr_with_aliased_tables() {
+        let query = select(["r.id", "d.title", "p.id"])
+            .from_expr(table("tenantdb.authz_resources").alias("r"))
+            .join_expr(
+                table("tenantdb.discussions").alias("d"),
+                col("d.id").eq(col("r.resource_key")),
+            )
+            .left_join_expr(
+                table("tenantdb.posts").alias("p"),
+                col("p.discussion_id").eq(col("d.id")),
+            );
+        assert_eq!(
+            query.to_sql(),
+            "SELECT r.id, d.title, p.id FROM tenantdb.authz_resources AS r \
+             JOIN tenantdb.discussions AS d ON d.id = r.resource_key \
+             LEFT JOIN tenantdb.posts AS p ON p.discussion_id = d.id"
+        );
+
+        let sql = select(["*"])
+            .from("a")
+            .right_join_expr(table("b").alias("x"), col("a.id").eq(col("x.id")))
+            .full_join_expr(table("c").alias("y"), col("a.id").eq(col("y.id")))
+            .cross_join_expr(table("d").alias("z"))
+            .join_expr(
+                subquery(select(["id"]).from("e"), "s"),
+                col("a.id").eq(col("s.id")),
+            )
+            .to_sql();
+        assert_eq!(
+            sql,
+            "SELECT * FROM a RIGHT JOIN b AS x ON a.id = x.id \
+             FULL JOIN c AS y ON a.id = y.id CROSS JOIN d AS z \
+             JOIN (SELECT id FROM e) AS s ON a.id = s.id"
+        );
+    }
+
+    #[test]
+    fn test_join_expr_alias_matches_parsed_ast() {
+        let built = select(["d.id"])
+            .from("r")
+            .join_expr(table("discussions").alias("d"), col("d.id").eq(col("r.id")))
+            .build();
+        let parsed = Parser::parse_sql("SELECT d.id FROM r JOIN discussions AS d ON d.id = r.id")
+            .unwrap()
+            .remove(0);
+        let (Expression::Select(built), Expression::Select(parsed)) = (built, parsed) else {
+            panic!("expected SELECT statements");
+        };
+        assert_eq!(built.joins[0].this, parsed.joins[0].this);
     }
 
     #[test]
