@@ -132,7 +132,44 @@ pub(super) fn rewrite(f: &Function) -> Option<Expression> {
         }
         ("REGEXP_REPLACE", [s, pattern, replacement, flags @ ..]) if flags.len() <= 1 => {
             let (pattern, global) = regexp(text(pattern)?, flags, true)?;
-            let replacement = replacement_text(text(replacement)?)?;
+            let replacement = text(replacement)?;
+            if pattern.is_empty() {
+                // An empty match has no captures. Insert once before the
+                // first character, or at every UTF-8 boundary including EOF.
+                let mut literal = String::new();
+                let mut chars = replacement.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next()? {
+                            '&' | '1'..='9' => continue,
+                            '\\' => (),
+                            _ => return None,
+                        }
+                    }
+                    literal.push(c);
+                }
+                let sep = Expression::string(literal);
+                if !global {
+                    return Some(call("concat", vec![sep, s.clone()]));
+                }
+                let parts = call("arrayPushBack", vec![characters(s), Expression::string("")]);
+                let joined = call("arrayStringConcat", vec![parts, sep.clone()]);
+                let result = call("concat", vec![sep, joined]);
+                return match s {
+                    Expression::Null(_) => Some(s.clone()),
+                    Expression::Literal(_) => Some(result),
+                    Expression::Column(_) => Some(call(
+                        "if",
+                        vec![
+                            call("isNull", vec![s.clone()]),
+                            Expression::Null(Null),
+                            result,
+                        ],
+                    )),
+                    _ => None,
+                };
+            }
+            let replacement = replacement_text(replacement)?;
             Some(call(
                 if global {
                     "replaceRegexpAll"
@@ -212,6 +249,29 @@ fn regexp(pattern: &str, flags: &[Expression], replace: bool) -> Option<(String,
             result.push(c);
         }
     } else {
+        // POSIX picks the longest match, RE2 the first. Reorder only
+        // plain literals. Anchors have zero width and equal-length
+        // captures can keep their order (and group numbers).
+        if replace && pattern.contains('|') {
+            let literal = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric());
+            let mut parts: Vec<_> = pattern.split('|').collect();
+            if parts.iter().all(|s| literal(s)) {
+                parts.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                result.push_str(newline);
+                result.push_str(&parts.join("|"));
+                return Some((result, global));
+            }
+            let anchors = parts.iter().all(|s| matches!(*s, "^" | "$"));
+            let captures = parts.iter().all(|s| {
+                s.len() == parts[0].len()
+                    && s.strip_prefix('(')
+                        .and_then(|s| s.strip_suffix(')'))
+                        .is_some_and(literal)
+            });
+            if !anchors && !captures {
+                return None;
+            }
+        }
         // PostgreSQL also excludes newlines from negated bracket classes.
         if newline.contains("-s") && pattern.contains("[^") {
             return None;

@@ -119,3 +119,25 @@ fn first_subexpression_defaults_to_the_whole_match_without_captures() {
         "SELECT arrayElementOrNull(extractAll(s, 'foo'), 1)"
     );
 }
+
+#[test]
+fn replace_empty_matches_and_prefer_longest_literal_alternative() {
+    assert_eq!(
+        pg("SELECT regexp_replace('abc', '', 'X')"),
+        "SELECT concat('X', 'abc')"
+    );
+    let out = pg("SELECT regexp_replace('日本', '', 'X', 'g')");
+    assert!(
+        out.contains("arrayPushBack(extractAll('日本', '(?s).'), '')"),
+        "{out}"
+    );
+    assert_eq!(
+        pg("SELECT regexp_replace('abcd', 'ab|abcd', 'X')"),
+        "SELECT replaceRegexpOne('abcd', 'abcd|ab', 'X')"
+    );
+    assert!(!pg("SELECT regexp_replace(s,'(a|ab)','X','g')").contains("replaceRegexpAll"));
+    assert!(pg("SELECT regexp_replace(s, 'a|ab', 'X', 'q')").contains(r"a\\|ab"));
+    assert!(pg("SELECT regexp_replace(s, '^|$', 'X', 'g')").contains("replaceRegexpAll"));
+    assert!(pg(r"SELECT regexp_replace(s, '(a)|(b)', '[\1\2]', 'g')").contains("replaceRegexpAll"));
+    assert!(!pg("SELECT regexp_replace(s, '(a)|(ab)', 'X', 'g')").contains("replaceRegexpAll"));
+}
