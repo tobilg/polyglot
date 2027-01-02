@@ -7502,3 +7502,71 @@ fn duckdb_unpacked_columns_preserves_star_modifiers_in_arguments() {
         assert_eq!(generated, sql);
     }
 }
+
+mod teradata_conversion_syntax {
+    use super::*;
+    use DialectType::*;
+
+    #[test]
+    fn conversion_suffixes_parse_as_casts() {
+        let cases = [
+            (
+                "SELECT CAST(t.order_date AS FORMAT 'YYYYMMDD')(CHAR(8)) FROM t",
+                "SELECT CAST(CAST(t.order_date AS FORMAT 'YYYYMMDD') AS CHAR(8)) FROM t",
+            ),
+            (
+                "SELECT t.order_date (FORMAT 'YYYYMMDD') (CHAR(8)) FROM t",
+                "SELECT CAST(t.order_date (FORMAT 'YYYYMMDD') AS CHAR(8)) FROM t",
+            ),
+            (
+                "SELECT order_date (FORMAT 'YYYYMMDD') (CHAR(8)) FROM t",
+                "SELECT CAST(order_date (FORMAT 'YYYYMMDD') AS CHAR(8)) FROM t",
+            ),
+            (
+                "SELECT t.order_date (FORMAT 'YYYYMMDD') FROM t",
+                "SELECT t.order_date (FORMAT 'YYYYMMDD') FROM t",
+            ),
+            (
+                "SELECT order_date (CHAR(8)), t.amount (DECIMAL(10, 2)) FROM t",
+                "SELECT CAST(order_date AS CHAR(8)), CAST(t.amount AS DECIMAL(10, 2)) FROM t",
+            ),
+            (
+                "SELECT order_date (DATE, FORMAT 'YYYY-MM-DD') FROM t",
+                "SELECT CAST(order_date AS DATE FORMAT 'YYYY-MM-DD') FROM t",
+            ),
+            (
+                "SELECT order_date (FORMAT 'YYYY-MM-DD', DATE) FROM t",
+                "SELECT CAST(order_date AS DATE FORMAT 'YYYY-MM-DD') FROM t",
+            ),
+            (
+                "SELECT 1 (DECIMAL(10, 2)), 'x' (CHAR(3)), (a + b) (INTEGER) FROM t",
+                "SELECT CAST(1 AS DECIMAL(10, 2)), CAST('x' AS CHAR(3)), CAST((a + b) AS INT) FROM t",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(transpile(sql, Teradata, Teradata), expected, "{sql}");
+            assert_eq!(transpile(expected, Teradata, Teradata), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn function_calls_and_other_dialects_are_unchanged() {
+        let sql = "SELECT YEAR(DATE), MAX(DATE), ADD_MONTHS(DATE, 1) FROM t WHERE x IN (DATE)";
+        assert_eq!(transpile(sql, Teradata, Teradata), sql);
+
+        let sql = "SELECT t.f(CHAR(8)) FROM t";
+        assert_eq!(transpile(sql, DuckDB, DuckDB), sql);
+    }
+
+    #[test]
+    fn conversion_suffixes_transpile_as_casts() {
+        assert_eq!(
+            transpile(
+                "SELECT t.order_date (CHAR(8)), x (INTEGER) FROM t",
+                Teradata,
+                DuckDB
+            ),
+            "SELECT CAST(t.order_date AS TEXT), CAST(x AS INT) FROM t"
+        );
+    }
+}

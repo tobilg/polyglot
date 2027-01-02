@@ -34674,24 +34674,102 @@ impl Parser {
             }
         }
 
-        // Teradata: (FORMAT '...') phrase after an expression
-        if matches!(
+        // Teradata conversion syntax after an expression:
+        //   expr (FORMAT '...'), expr (type), expr (type, FORMAT '...'),
+        //   expr (FORMAT '...', type), and chains such as expr (FORMAT '...') (CHAR(8)).
+        while self.teradata_conversion_suffix_follows() {
+            self.skip(); // consume (
+            let mut format = None;
+            let mut data_type = None;
+            loop {
+                if self.match_token(TokenType::Format) {
+                    if format.is_some() {
+                        return Err(self.parse_error("Duplicate FORMAT phrase"));
+                    }
+                    format = Some(self.expect_string()?);
+                } else {
+                    if data_type.is_some() {
+                        return Err(self.parse_error("Duplicate data type in conversion"));
+                    }
+                    data_type = Some(self.parse_data_type()?);
+                }
+                if !self.match_token(TokenType::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenType::RParen)?;
+            expr = match (data_type, format) {
+                (Some(to), format) => Expression::Cast(Box::new(Cast {
+                    this: expr,
+                    to,
+                    trailing_comments: Vec::new(),
+                    double_colon_syntax: false,
+                    format: format.map(|format| Box::new(Expression::string(&format))),
+                    default: None,
+                    inferred_type: None,
+                })),
+                (None, Some(format)) => Expression::FormatPhrase(Box::new(FormatPhrase {
+                    this: Box::new(expr),
+                    format,
+                })),
+                (None, None) => unreachable!("conversion suffix holds a type or a format"),
+            };
+        }
+
+        Ok(expr)
+    }
+
+    /// Teradata: whether `(FORMAT '...')` follows the current position.
+    fn teradata_format_phrase_follows(&self) -> bool {
+        matches!(
             self.config.dialect,
             Some(crate::dialects::DialectType::Teradata)
         ) && self.check(TokenType::LParen)
             && self.check_next(TokenType::Format)
-        {
-            self.skip(); // consume (
-            self.skip(); // consume FORMAT
-            let format = self.expect_string()?;
-            self.expect(TokenType::RParen)?;
-            expr = Expression::FormatPhrase(Box::new(FormatPhrase {
-                this: Box::new(expr),
-                format,
-            }));
-        }
+    }
 
-        Ok(expr)
+    /// Teradata: whether a parenthesized data type, optionally followed by a FORMAT
+    /// phrase, follows the current position, as in `expr (CHAR(8))`.
+    fn teradata_type_conversion_follows(&mut self) -> bool {
+        if !matches!(
+            self.config.dialect,
+            Some(crate::dialects::DialectType::Teradata)
+        ) || !self.check(TokenType::LParen)
+        {
+            return false;
+        }
+        let start = self.current;
+        self.skip(); // consume (
+        let follows = !self.check(TokenType::QuotedIdentifier)
+            && !self.check(TokenType::String)
+            && self.is_type_keyword()
+            && self.parse_data_type().is_ok()
+            && (self.check(TokenType::RParen)
+                || (self.check(TokenType::Comma) && self.check_next(TokenType::Format)));
+        self.current = start;
+        follows
+    }
+
+    /// Teradata: whether a conversion suffix (FORMAT phrase and/or data type) follows.
+    fn teradata_conversion_suffix_follows(&mut self) -> bool {
+        self.teradata_format_phrase_follows() || self.teradata_type_conversion_follows()
+    }
+
+    /// Teradata: whether `name (` starts a conversion of the column `name` rather than
+    /// a call. A FORMAT phrase always does; a bare data type does unless `name` is a
+    /// function known to the parser.
+    fn teradata_conversion_follows_name(&mut self, name: &str) -> bool {
+        if self.teradata_format_phrase_follows() {
+            return true;
+        }
+        if !self.teradata_type_conversion_follows() {
+            return false;
+        }
+        let upper = name.to_ascii_uppercase();
+        crate::function_registry::typed_function_spec_by_name_upper(&upper).is_none()
+            && crate::function_registry::parser_dispatch_behavior_by_name_upper(&upper).is_none()
+            && !crate::function_registry::is_aggregate_function_name_upper(&upper)
+            && !crate::function_registry::is_no_paren_function_name_upper(&upper)
     }
 
     /// Parse SingleStore JSON path extraction syntax
@@ -35929,11 +36007,7 @@ impl Parser {
         let name = ident.name.clone();
         let quoted = ident.quoted;
 
-        let is_teradata_format_phrase = matches!(
-            self.config.dialect,
-            Some(crate::dialects::DialectType::Teradata)
-        ) && self.check(TokenType::LParen)
-            && self.check_next(TokenType::Format);
+        let is_teradata_format_phrase = self.teradata_conversion_follows_name(&name);
         if !is_teradata_format_phrase && self.match_token(TokenType::LParen) {
             let upper_name = name.to_ascii_uppercase();
             if matches!(
@@ -36169,7 +36243,7 @@ impl Parser {
                 }
             }
 
-            if self.check(TokenType::LParen) {
+            if self.check(TokenType::LParen) && !self.teradata_conversion_suffix_follows() {
                 self.skip();
                 let args = if self.check(TokenType::RParen) {
                     Vec::new()
@@ -38214,11 +38288,7 @@ impl Parser {
             let name = token.text.to_string();
 
             // Check for function call (keyword followed by paren) - skip Teradata FORMAT phrase
-            let is_teradata_format_phrase = matches!(
-                self.config.dialect,
-                Some(crate::dialects::DialectType::Teradata)
-            ) && self.check(TokenType::LParen)
-                && self.check_next(TokenType::Format);
+            let is_teradata_format_phrase = self.teradata_conversion_follows_name(&name);
             if !is_teradata_format_phrase && self.match_token(TokenType::LParen) {
                 let upper_name = name.to_ascii_uppercase();
                 if matches!(
@@ -38294,7 +38364,7 @@ impl Parser {
                 let col_ident = self.expect_identifier_or_keyword_with_quoted()?;
 
                 // Check if this is a method call
-                if self.check(TokenType::LParen) {
+                if self.check(TokenType::LParen) && !self.teradata_conversion_suffix_follows() {
                     self.skip(); // consume (
                     let args = if self.check(TokenType::RParen) {
                         Vec::new()
@@ -44748,7 +44818,10 @@ impl Parser {
                     let is_quoted = self.check(TokenType::QuotedIdentifier);
                     let ident = Self::identifier_from_token(self.advance()?, is_quoted);
                     // Check if this is a method call (field followed by parentheses)
-                    if self.check(TokenType::LParen) && !is_quoted {
+                    if self.check(TokenType::LParen)
+                        && !is_quoted
+                        && !self.teradata_conversion_suffix_follows()
+                    {
                         // This is a method call like a.b.C() or x.EXTRACT()
                         self.skip(); // consume (
                         let args = if self.check(TokenType::RParen) {
