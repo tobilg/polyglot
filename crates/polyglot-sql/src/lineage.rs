@@ -1930,6 +1930,7 @@ fn set_operation_shell(expression: &Expression) -> Expression {
                 distribute_by: $op.distribute_by.clone(),
                 sort_by: $op.sort_by.clone(),
                 cluster_by: $op.cluster_by.clone(),
+                windows: $op.windows.clone(),
                 by_name: $op.by_name,
                 side: $op.side.clone(),
                 kind: $op.kind.clone(),

@@ -316,6 +316,7 @@ test-rust-verify-core:
 	@cargo test -p polyglot-sql --test duckdb_single_item_in
 	@cargo test -p polyglot-sql --test from_values_query_modifiers
 	@cargo test -p polyglot-sql --test from_subquery_set_operation
+	@cargo test -p polyglot-sql --test window_after_set_operation
 	@cargo test -p polyglot-sql --test mysql_date_format_postgres
 	@cargo test -p polyglot-sql --test sqlite_date_casts --test sqlite_datediff
 	@echo ""

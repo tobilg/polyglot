@@ -4243,6 +4243,9 @@ pub struct Union {
     /// CLUSTER BY clause (Hive/Spark)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_by: Option<ClusterBy>,
+    /// WINDOW clause applied to the entire UNION result (Spark/Databricks)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<NamedWindow>>,
     /// DuckDB, Snowflake, and BigQuery BY NAME modifier
     #[serde(default)]
     pub by_name: bool,
@@ -4313,6 +4316,9 @@ pub struct Intersect {
     /// CLUSTER BY clause (Hive/Spark)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_by: Option<ClusterBy>,
+    /// WINDOW clause applied to the entire INTERSECT result (Spark/Databricks)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<NamedWindow>>,
     /// DuckDB, Snowflake, and BigQuery BY NAME modifier
     #[serde(default)]
     pub by_name: bool,
@@ -4381,6 +4387,9 @@ pub struct Except {
     /// CLUSTER BY clause (Hive/Spark)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_by: Option<ClusterBy>,
+    /// WINDOW clause applied to the entire EXCEPT result (Spark/Databricks)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<NamedWindow>>,
     /// DuckDB, Snowflake, and BigQuery BY NAME modifier
     #[serde(default)]
     pub by_name: bool,

@@ -8161,7 +8161,7 @@ impl Generator {
         if wrap_intersect {
             self.write("(");
         }
-        self.generate_set_operand(&union.right)?;
+        self.generate_set_op_right(&union.right, union.windows.is_some())?;
         if wrap_intersect {
             self.write(")");
         }
@@ -8185,6 +8185,9 @@ impl Generator {
                 }
                 self.generate_ordered(ordered)?;
             }
+        }
+        if let Some(windows) = &union.windows {
+            self.write_window_clause(windows)?;
         }
         self.generate_set_op_limit_offset(union.limit.as_deref(), union.offset.as_deref())?;
         Ok(())
@@ -8318,7 +8321,7 @@ impl Generator {
         } else {
             self.write_space();
         }
-        self.generate_set_operand(&intersect.right)?;
+        self.generate_set_op_right(&intersect.right, intersect.windows.is_some())?;
         self.generate_set_op_distribution(
             intersect.distribute_by.as_ref(),
             intersect.cluster_by.as_ref(),
@@ -8339,6 +8342,9 @@ impl Generator {
                 }
                 self.generate_ordered(ordered)?;
             }
+        }
+        if let Some(windows) = &intersect.windows {
+            self.write_window_clause(windows)?;
         }
         self.generate_set_op_limit_offset(intersect.limit.as_deref(), intersect.offset.as_deref())?;
         Ok(())
@@ -8492,7 +8498,7 @@ impl Generator {
         } else {
             self.write_space();
         }
-        self.generate_set_operand(&except.right)?;
+        self.generate_set_op_right(&except.right, except.windows.is_some())?;
         self.generate_set_op_distribution(
             except.distribute_by.as_ref(),
             except.cluster_by.as_ref(),
@@ -8513,6 +8519,9 @@ impl Generator {
                 }
                 self.generate_ordered(ordered)?;
             }
+        }
+        if let Some(windows) = &except.windows {
+            self.write_window_clause(windows)?;
         }
         self.generate_set_op_limit_offset(except.limit.as_deref(), except.offset.as_deref())?;
         Ok(())
@@ -37809,6 +37818,21 @@ impl Generator {
         for expr in &e.expressions {
             self.write_space();
             self.generate_expression(expr)?;
+        }
+        Ok(())
+    }
+
+    /// Right operand of a UNION / INTERSECT / EXCEPT. A `WINDOW` clause after a bare
+    /// `SELECT` belongs to that `SELECT`, so the operand is parenthesized when the set
+    /// operation has one.
+    fn generate_set_op_right(&mut self, right: &Expression, has_windows: bool) -> Result<()> {
+        let wrap = has_windows && matches!(right, Expression::Select(_));
+        if wrap {
+            self.write("(");
+        }
+        self.generate_set_operand(right)?;
+        if wrap {
+            self.write(")");
         }
         Ok(())
     }

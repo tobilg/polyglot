@@ -181,7 +181,9 @@ use crate::expressions::{DataType, Expression};
     feature = "generate",
     feature = "semantic"
 ))]
-use crate::expressions::{From, FunctionBody, Join, Null, OrderBy, OutputClause, TableRef, With};
+use crate::expressions::{
+    From, FunctionBody, Join, NamedWindow, Null, OrderBy, OutputClause, TableRef, With,
+};
 #[cfg(feature = "transpile")]
 use crate::generator::UnsupportedLevel;
 #[cfg(feature = "generate")]
@@ -941,9 +943,15 @@ fn transform_recursive_inner(
                     && select.windows.is_none()
                     && select.settings.is_none()
             }
-            Expression::Union(set_op) => set_op.with.is_none() && set_op.order_by.is_none(),
-            Expression::Intersect(set_op) => set_op.with.is_none() && set_op.order_by.is_none(),
-            Expression::Except(set_op) => set_op.with.is_none() && set_op.order_by.is_none(),
+            Expression::Union(set_op) => {
+                set_op.with.is_none() && set_op.order_by.is_none() && set_op.windows.is_none()
+            }
+            Expression::Intersect(set_op) => {
+                set_op.with.is_none() && set_op.order_by.is_none() && set_op.windows.is_none()
+            }
+            Expression::Except(set_op) => {
+                set_op.with.is_none() && set_op.order_by.is_none() && set_op.windows.is_none()
+            }
             Expression::Subquery(subquery) => subquery.order_by.is_none(),
             Expression::Vertica(_)
             | Expression::AtTimeZone(_)
@@ -1209,6 +1217,30 @@ fn transform_order_by_recursive(
     feature = "generate",
     feature = "semantic"
 ))]
+// ORDER BY of each named window in a WINDOW clause, of a SELECT or of a set operation.
+fn transform_named_window_orders(windows: &mut [NamedWindow], transform_fn: &TransformFn<'_>) {
+    for window in windows {
+        window.spec.order_by = std::mem::take(&mut window.spec.order_by)
+            .into_iter()
+            .map(|mut ordered| {
+                let original = ordered.this.clone();
+                ordered.this =
+                    transform_recursive_dyn(ordered.this, transform_fn).unwrap_or(original);
+                match transform_fn(Expression::Ordered(Box::new(ordered.clone()))) {
+                    Ok(Expression::Ordered(transformed)) => *transformed,
+                    Ok(_) | Err(_) => ordered,
+                }
+            })
+            .collect();
+    }
+}
+
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
 // A failed transform inside a CTE must leave its original body intact. Copy
 // and discard that backup iteratively: derived Clone and Drop recurse through
 // the entire nested query without passing through transform_recursive.
@@ -1457,22 +1489,8 @@ fn transform_recursive_reference(
             }
 
             // Transform WINDOW clause order_by
-            if let Some(ref mut windows) = select.windows {
-                for nw in windows.iter_mut() {
-                    nw.spec.order_by = std::mem::take(&mut nw.spec.order_by)
-                        .into_iter()
-                        .map(|o| {
-                            let mut o = o;
-                            let original = o.this.clone();
-                            o.this =
-                                transform_recursive_dyn(o.this, transform_fn).unwrap_or(original);
-                            match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
-                                Ok(Expression::Ordered(transformed)) => *transformed,
-                                Ok(_) | Err(_) => o,
-                            }
-                        })
-                        .collect();
-                }
+            if let Some(windows) = &mut select.windows {
+                transform_named_window_orders(windows, transform_fn);
             }
 
             // Transform QUALIFY
@@ -1942,6 +1960,9 @@ fn transform_recursive_reference(
                     .collect();
                 u.order_by = Some(order);
             }
+            if let Some(windows) = &mut u.windows {
+                transform_named_window_orders(windows, transform_fn);
+            }
             if let Some(mut with) = u.with.take() {
                 transform_cte_bodies(&mut with, transform_fn);
                 u.with = Some(with);
@@ -1969,6 +1990,9 @@ fn transform_recursive_reference(
                     .collect();
                 i.order_by = Some(order);
             }
+            if let Some(windows) = &mut i.windows {
+                transform_named_window_orders(windows, transform_fn);
+            }
             if let Some(mut with) = i.with.take() {
                 transform_cte_bodies(&mut with, transform_fn);
                 i.with = Some(with);
@@ -1995,6 +2019,9 @@ fn transform_recursive_reference(
                     })
                     .collect();
                 e.order_by = Some(order);
+            }
+            if let Some(windows) = &mut e.windows {
+                transform_named_window_orders(windows, transform_fn);
             }
             if let Some(mut with) = e.with.take() {
                 transform_cte_bodies(&mut with, transform_fn);
