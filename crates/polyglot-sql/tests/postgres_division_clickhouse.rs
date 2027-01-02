@@ -78,3 +78,35 @@ fn preserves_types_proven_by_nested_rewrites() {
         "{out:?}"
     );
 }
+
+#[test]
+fn postgres_aggregates_and_nullif_use_their_resolved_integer_types() {
+    for (value, width) in [
+        ("count(*)", "Int64"),
+        ("count(DISTINCT a)", "Int64"),
+        ("sum(a)", "Int64"),
+        ("sum(a::smallint)", "Int64"),
+        ("min(a)", "Int32"),
+        ("max(a::bigint)", "Int64"),
+        ("NULLIF(a, 3)", "Int32"),
+        ("NULLIF(a, NULL)", "Int32"),
+    ] {
+        let sql = format!("SELECT {value} / 2 FROM (SELECT 7 AS a) t");
+        let out = transpile(&sql, DialectType::PostgreSQL, DialectType::ClickHouse).unwrap();
+        assert!(
+            out[0].contains("intDiv(") && out[0].contains(&format!("CAST(2 AS Nullable({width}))")),
+            "{sql}: {out:?}"
+        );
+    }
+    for value in [
+        "sum(a::bigint)",
+        "sum(a::numeric)",
+        "min(a::float)",
+        "max(SIGN(a))",
+        "NULLIF(a, 0.5)",
+    ] {
+        let sql = format!("SELECT {value} / 2 FROM (SELECT 7 AS a) t");
+        let out = transpile(&sql, DialectType::PostgreSQL, DialectType::ClickHouse).unwrap();
+        assert!(!out[0].contains("intDiv("), "{sql}: {out:?}");
+    }
+}
