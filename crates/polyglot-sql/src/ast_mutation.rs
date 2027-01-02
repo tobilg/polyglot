@@ -201,6 +201,38 @@ pub(crate) fn set_insert_query(expression: &mut Expression, query: Expression) -
     Ok(())
 }
 
+/// Append assignments to a MySQL-style `ON DUPLICATE KEY UPDATE` clause.
+pub(crate) fn append_insert_on_duplicate_key_update(
+    expression: &mut Expression,
+    assignments: Vec<(Identifier, Expression)>,
+) -> Result<()> {
+    let Expression::Insert(insert) = expression else {
+        return Err(invalid_method("on_duplicate_key_update", expression));
+    };
+    let sets = assignments
+        .into_iter()
+        .map(|(column, value)| binary(BinaryKind::Eq, Expression::Identifier(column), value));
+    match insert.on_conflict.as_deref_mut() {
+        Some(Expression::OnConflict(conflict)) if conflict.duplicate.is_some() => {
+            conflict.expressions.extend(sets);
+        }
+        _ => {
+            insert.on_conflict = Some(Box::new(Expression::OnConflict(Box::new(OnConflict {
+                duplicate: Some(Box::new(Expression::Boolean(BooleanLiteral {
+                    value: true,
+                }))),
+                expressions: sets.collect(),
+                action: None,
+                conflict_keys: None,
+                index_predicate: None,
+                constraint: None,
+                where_: None,
+            }))));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn append_join(expression: &mut Expression, join: Join) -> Result<()> {
     as_select_mut(expression, "join")?.joins.push(join);
     Ok(())

@@ -1982,6 +1982,37 @@ impl InsertBuilder {
         })
     }
 
+    /// Add a MySQL-style `ON DUPLICATE KEY UPDATE` clause.
+    ///
+    /// Each `(column, value)` pair becomes one `column = value` assignment. Repeated
+    /// calls append further assignments to the same clause.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use polyglot_sql::builder::*;
+    ///
+    /// let sql = insert_into("counters")
+    ///     .columns(["id", "hits"])
+    ///     .values([lit(1), lit(1)])
+    ///     .on_duplicate_key_update(vec![("hits", col("hits").add(lit(1)))])
+    ///     .to_sql();
+    /// assert_eq!(
+    ///     sql,
+    ///     "INSERT INTO counters (id, hits) VALUES (1, 1) ON DUPLICATE KEY UPDATE hits = hits + 1"
+    /// );
+    /// ```
+    pub fn on_duplicate_key_update(self, assignments: Vec<(&str, Expr)>) -> Self {
+        let assignments = assignments
+            .into_iter()
+            .map(|(column, value)| (builder_identifier(column), value.0))
+            .collect();
+        self.edit(|expression| {
+            engine::append_insert_on_duplicate_key_update(expression, assignments)
+                .expect("insert builder accepts ON DUPLICATE KEY UPDATE clauses")
+        })
+    }
+
     /// Consume this builder and produce the final [`Expression::Insert`] AST node.
     pub fn build(self) -> Expression {
         Expression::Insert(Box::new(self.insert))
@@ -2998,6 +3029,49 @@ mod tests {
             sql,
             "INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob')"
         );
+    }
+
+    #[test]
+    fn test_insert_on_duplicate_key_update() {
+        let sql = "INSERT INTO tenantdb.search_projection_state (tenant_id, updated_at) \
+                   VALUES (:tenant_id, NOW()) ON DUPLICATE KEY UPDATE \
+                   tenant_id = VALUES(tenant_id), updated_at = NOW()";
+        let built = insert_into("tenantdb.search_projection_state")
+            .columns(["tenant_id", "updated_at"])
+            .values([param("tenant_id"), func("NOW", [])])
+            .on_duplicate_key_update(vec![("tenant_id", func("VALUES", [col("tenant_id")]))])
+            .on_duplicate_key_update(vec![("updated_at", func("NOW", []))]);
+        assert_eq!(built.to_sql(), sql);
+
+        let query = insert_into("t")
+            .columns(["a"])
+            .query(select(["a"]).from("s"))
+            .on_duplicate_key_update(vec![("a", col("s.a"))])
+            .to_sql();
+        assert_eq!(
+            query,
+            "INSERT INTO t (a) SELECT a FROM s ON DUPLICATE KEY UPDATE a = s.a"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "dialect-tidb")]
+    fn test_insert_on_duplicate_key_update_matches_parsed_ast() {
+        let sql = "INSERT INTO `job queue` (`job id`) VALUES (?) \
+                   ON DUPLICATE KEY UPDATE `job id` = VALUES(`job id`)";
+        let built = insert_into("job queue")
+            .columns(["job id"])
+            .values([placeholder()])
+            .on_duplicate_key_update(vec![("job id", func("VALUES", [col("job id")]))])
+            .build();
+        for dialect in [DialectType::TiDB, DialectType::MySQL] {
+            assert_eq!(crate::generate(&built, dialect).unwrap(), sql);
+        }
+        let parsed = crate::parse(sql, DialectType::TiDB).unwrap().remove(0);
+        let (Expression::Insert(built), Expression::Insert(parsed)) = (built, parsed) else {
+            panic!("expected INSERT");
+        };
+        assert_eq!(built.on_conflict, parsed.on_conflict);
     }
 
     #[test]
