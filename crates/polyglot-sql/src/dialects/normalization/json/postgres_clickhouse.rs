@@ -29,10 +29,10 @@ fn document(e: &Expression) -> Expression {
             c.this.clone()
         }
         Expression::ParseJson(f) if text(&f.this).is_some() => f.this.clone(),
-        // JSONType and JSONExtract* operate on serialized text. A column
-        // can be native JSON or an already serialized nullable string.
-        Expression::Column(_) => as_text_document(e.clone()),
-        _ => e.clone(),
+        Expression::Literal(_) | Expression::Null(_) => e.clone(),
+        // JSONType and JSONExtract* read serialized text. Casts and
+        // expressions such as COALESCE can return native JSON too.
+        _ => as_text_document(e.clone()),
     }
 }
 

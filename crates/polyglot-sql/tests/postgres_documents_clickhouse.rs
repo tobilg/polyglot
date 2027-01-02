@@ -166,3 +166,29 @@ fn inspect_native_json_columns_as_text() {
         );
     }
 }
+
+#[test]
+fn inspect_expressions_that_produce_native_json() {
+    for (expr, expected) in [
+        (
+            "jsonb_typeof(x::jsonb)",
+            "JSONType(CAST(x::JSON, 'Nullable(String)'))",
+        ),
+        (
+            "jsonb_typeof(coalesce(j, '{}'::jsonb))",
+            "JSONType(CAST(COALESCE(j, '{}'::JSON), 'Nullable(String)'))",
+        ),
+        (
+            "jsonb_array_length(x::jsonb)",
+            "JSONLength(CAST(x::JSON, 'Nullable(String)'))",
+        ),
+        (
+            "x::jsonb -> 0",
+            "JSONExtractArrayRaw(CAST(x::JSON, 'Nullable(String)'))",
+        ),
+    ] {
+        let out = pg(&format!("SELECT {expr}"));
+        assert!(out.contains(expected), "{out}");
+    }
+    assert!(pg("SELECT json_typeof('null')").contains("JSONType('null')"));
+}
