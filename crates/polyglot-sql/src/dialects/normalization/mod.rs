@@ -13,6 +13,7 @@ mod hana;
 mod json;
 mod operators;
 mod postgres_interval;
+mod postgres_strings_clickhouse;
 mod scalar;
 mod statements;
 pub(in crate::dialects) mod temporal;
