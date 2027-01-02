@@ -7550,8 +7550,74 @@ mod teradata_conversion_syntax {
     }
 
     #[test]
+    fn title_and_named_phrases() {
+        let cases = [
+            (
+                "SELECT salary (TITLE 'Annual Salary') FROM t",
+                "SELECT salary (TITLE 'Annual Salary') FROM t",
+            ),
+            (
+                "SELECT t.c (FORMAT '999', TITLE 'C', NAMED c2) FROM t",
+                "SELECT t.c (FORMAT '999') (TITLE 'C') AS c2 FROM t",
+            ),
+            (
+                "SELECT (a + b) (NAMED total) FROM t",
+                "SELECT (a + b) AS total FROM t",
+            ),
+            (
+                "SELECT (a + b (NAMED s)) * 2, s + 1 FROM t",
+                "SELECT (a + b (NAMED s)) * 2, s + 1 FROM t",
+            ),
+            (
+                "SELECT order_date (DATE, FORMAT 'YYYY-MM-DD', NAMED d) FROM t",
+                "SELECT CAST(order_date AS DATE FORMAT 'YYYY-MM-DD') AS d FROM t",
+            ),
+            (
+                "SELECT x (TITLE 'It''s') (CHAR(3)) FROM t",
+                "SELECT CAST(x (TITLE 'It''s') AS CHAR(3)) FROM t",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(transpile(sql, Teradata, Teradata), expected, "{sql}");
+            assert_eq!(transpile(expected, Teradata, Teradata), expected, "{sql}");
+        }
+
+        let ast = polyglot_sql::parse("SELECT (a + b) (NAMED total) FROM t", Teradata).unwrap();
+        let polyglot_sql::Expression::Select(select) = &ast[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(
+            matches!(&select.expressions[0], polyglot_sql::Expression::Alias(a) if a.alias.name == "total")
+        );
+    }
+
+    #[test]
+    fn attribute_phrases_after_date_and_time_keywords() {
+        let cases = [
+            (
+                "SELECT DATE (FORMAT 'YYYYMMDD') (CHAR(8)) FROM t",
+                "SELECT CAST(DATE (FORMAT 'YYYYMMDD') AS CHAR(8)) FROM t",
+            ),
+            (
+                "SELECT DATE (FORMAT 'YYYYMMDD'), TIME (FORMAT 'HH:MI') FROM t",
+                "SELECT DATE (FORMAT 'YYYYMMDD'), TIME (FORMAT 'HH:MI') FROM t",
+            ),
+            (
+                "SELECT DATE (NAMED today), DATE(x), DATE '2020-01-01' FROM t",
+                "SELECT DATE AS today, DATE(x), DATE '2020-01-01' FROM t",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(transpile(sql, Teradata, Teradata), expected, "{sql}");
+        }
+    }
+
+    #[test]
     fn function_calls_and_other_dialects_are_unchanged() {
         let sql = "SELECT YEAR(DATE), MAX(DATE), ADD_MONTHS(DATE, 1) FROM t WHERE x IN (DATE)";
+        assert_eq!(transpile(sql, Teradata, Teradata), sql);
+
+        let sql = "SELECT F(title), G(named, 1), H(named) FROM t";
         assert_eq!(transpile(sql, Teradata, Teradata), sql);
 
         let sql = "SELECT t.f(CHAR(8)) FROM t";

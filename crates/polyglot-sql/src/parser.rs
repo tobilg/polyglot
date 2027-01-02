@@ -3910,7 +3910,16 @@ impl Parser {
                     self.skip(); // =
                     Expression::Alias(Box::new(Alias::new(self.parse_expression()?, alias)))
                 } else {
-                    self.parse_expression()?
+                    match self.parse_expression()? {
+                        // Teradata: a projection-level `expr (NAMED name)` is a column alias
+                        Expression::NamedPhrase(named) => {
+                            let NamedPhrase { this, name } = *named;
+                            let mut alias = Alias::new(*this, name);
+                            alias.alias_explicit_as = true;
+                            Expression::Alias(Box::new(alias))
+                        }
+                        expr => expr,
+                    }
                 };
 
                 // ClickHouse: COLUMNS(id, value) EXCEPT (id) REPLACE (5 AS id) APPLY func
@@ -34675,18 +34684,34 @@ impl Parser {
         }
 
         // Teradata conversion syntax after an expression:
-        //   expr (FORMAT '...'), expr (type), expr (type, FORMAT '...'),
-        //   expr (FORMAT '...', type), and chains such as expr (FORMAT '...') (CHAR(8)).
+        //   expr (FORMAT '...'), expr (TITLE '...'), expr (NAMED name), expr (type),
+        //   comma-separated combinations such as expr (DATE, FORMAT '...'), and chains
+        //   such as expr (FORMAT '...') (CHAR(8)).
         while self.teradata_conversion_suffix_follows() {
             self.skip(); // consume (
             let mut format = None;
+            let mut title = None;
+            let mut named = None;
             let mut data_type = None;
             loop {
-                if self.match_token(TokenType::Format) {
+                if self.check(TokenType::Format) {
                     if format.is_some() {
                         return Err(self.parse_error("Duplicate FORMAT phrase"));
                     }
+                    self.skip();
                     format = Some(self.expect_string()?);
+                } else if self.teradata_title_phrase_at(0) {
+                    if title.is_some() {
+                        return Err(self.parse_error("Duplicate TITLE phrase"));
+                    }
+                    self.skip();
+                    title = Some(self.expect_string()?);
+                } else if self.teradata_named_phrase_at(0) {
+                    if named.is_some() {
+                        return Err(self.parse_error("Duplicate NAMED phrase"));
+                    }
+                    self.skip();
+                    named = Some(self.expect_identifier_or_keyword_with_quoted()?);
                 } else {
                     if data_type.is_some() {
                         return Err(self.parse_error("Duplicate data type in conversion"));
@@ -34698,38 +34723,93 @@ impl Parser {
                 }
             }
             self.expect(TokenType::RParen)?;
-            expr = match (data_type, format) {
-                (Some(to), format) => Expression::Cast(Box::new(Cast {
+            if let Some(to) = data_type {
+                expr = Expression::Cast(Box::new(Cast {
                     this: expr,
                     to,
                     trailing_comments: Vec::new(),
                     double_colon_syntax: false,
-                    format: format.map(|format| Box::new(Expression::string(&format))),
+                    format: format
+                        .take()
+                        .map(|format| Box::new(Expression::string(&format))),
                     default: None,
                     inferred_type: None,
-                })),
-                (None, Some(format)) => Expression::FormatPhrase(Box::new(FormatPhrase {
+                }));
+            }
+            if let Some(format) = format {
+                expr = Expression::FormatPhrase(Box::new(FormatPhrase {
                     this: Box::new(expr),
                     format,
-                })),
-                (None, None) => unreachable!("conversion suffix holds a type or a format"),
-            };
+                }));
+            }
+            if let Some(title) = title {
+                expr = Expression::TitlePhrase(Box::new(TitlePhrase {
+                    this: Box::new(expr),
+                    title,
+                }));
+            }
+            if let Some(name) = named {
+                expr = Expression::NamedPhrase(Box::new(NamedPhrase {
+                    this: Box::new(expr),
+                    name,
+                }));
+            }
         }
 
         Ok(expr)
     }
 
-    /// Teradata: whether `(FORMAT '...')` follows the current position.
+    fn teradata_token_is_word(&self, offset: usize, word: &str) -> bool {
+        self.peek_nth(offset).is_some_and(|token| {
+            matches!(token.token_type, TokenType::Var | TokenType::Identifier)
+                && token
+                    .text(self.source.as_deref().unwrap_or_default())
+                    .eq_ignore_ascii_case(word)
+        })
+    }
+
+    /// Teradata: whether `TITLE '...'` starts `offset` tokens ahead.
+    fn teradata_title_phrase_at(&self, offset: usize) -> bool {
+        self.teradata_token_is_word(offset, "TITLE")
+            && self
+                .peek_nth(offset + 1)
+                .is_some_and(|token| token.token_type == TokenType::String)
+    }
+
+    /// Teradata: whether `NAMED name` followed by `,` or `)` starts `offset` tokens ahead.
+    fn teradata_named_phrase_at(&self, offset: usize) -> bool {
+        self.teradata_token_is_word(offset, "NAMED")
+            && self.peek_nth(offset + 1).is_some_and(|token| {
+                !matches!(
+                    token.token_type,
+                    TokenType::Comma | TokenType::RParen | TokenType::LParen | TokenType::String
+                )
+            })
+            && self.peek_nth(offset + 2).is_some_and(|token| {
+                matches!(token.token_type, TokenType::Comma | TokenType::RParen)
+            })
+    }
+
+    /// Teradata: whether a FORMAT, TITLE or NAMED phrase starts `offset` tokens ahead.
+    fn teradata_attribute_at(&self, offset: usize) -> bool {
+        self.peek_nth(offset)
+            .is_some_and(|token| token.token_type == TokenType::Format)
+            || self.teradata_title_phrase_at(offset)
+            || self.teradata_named_phrase_at(offset)
+    }
+
+    /// Teradata: whether `(FORMAT '...')`, `(TITLE '...')` or `(NAMED name)` follows
+    /// the current position.
     fn teradata_format_phrase_follows(&self) -> bool {
         matches!(
             self.config.dialect,
             Some(crate::dialects::DialectType::Teradata)
         ) && self.check(TokenType::LParen)
-            && self.check_next(TokenType::Format)
+            && self.teradata_attribute_at(1)
     }
 
-    /// Teradata: whether a parenthesized data type, optionally followed by a FORMAT
-    /// phrase, follows the current position, as in `expr (CHAR(8))`.
+    /// Teradata: whether a parenthesized data type, optionally followed by attribute
+    /// phrases, follows the current position, as in `expr (CHAR(8))`.
     fn teradata_type_conversion_follows(&mut self) -> bool {
         if !matches!(
             self.config.dialect,
@@ -34745,12 +34825,12 @@ impl Parser {
             && self.is_type_keyword()
             && self.parse_data_type().is_ok()
             && (self.check(TokenType::RParen)
-                || (self.check(TokenType::Comma) && self.check_next(TokenType::Format)));
+                || (self.check(TokenType::Comma) && self.teradata_attribute_at(1)));
         self.current = start;
         follows
     }
 
-    /// Teradata: whether a conversion suffix (FORMAT phrase and/or data type) follows.
+    /// Teradata: whether a conversion suffix (attribute phrases and/or data type) follows.
     fn teradata_conversion_suffix_follows(&mut self) -> bool {
         self.teradata_format_phrase_follows() || self.teradata_type_conversion_follows()
     }
@@ -37067,8 +37147,8 @@ impl Parser {
                 }
                 return Ok(Expression::Literal(Box::new(Literal::Date(str_token.text))));
             }
-            // Check for DATE() function call
-            if self.match_token(TokenType::LParen) {
+            // Check for DATE() function call (not a Teradata attribute phrase)
+            if !self.teradata_format_phrase_follows() && self.match_token(TokenType::LParen) {
                 let func_expr = self.parse_typed_function(&original_text, "DATE", false)?;
                 return self.maybe_parse_over(func_expr);
             }
@@ -37091,8 +37171,8 @@ impl Parser {
                 let str_token = self.advance()?;
                 return Ok(Expression::Literal(Box::new(Literal::Time(str_token.text))));
             }
-            // Check for TIME() function call
-            if self.match_token(TokenType::LParen) {
+            // Check for TIME() function call (not a Teradata attribute phrase)
+            if !self.teradata_format_phrase_follows() && self.match_token(TokenType::LParen) {
                 let func_expr = self.parse_typed_function(&original_text, "TIME", false)?;
                 return self.maybe_parse_over(func_expr);
             }

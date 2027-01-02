@@ -712,6 +712,8 @@ define_expression_subclasses!(
     AtIndex,
     FromTimeZone,
     FormatPhrase,
+    TitlePhrase,
+    NamedPhrase,
     ForIn,
     TimeUnit,
     IntervalOp,
