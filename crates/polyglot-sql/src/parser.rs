@@ -47005,7 +47005,10 @@ impl Parser {
                 Ok(DataType::Decimal { precision, scale })
             }
             "BOOLEAN" | "BOOL" => Ok(DataType::Boolean),
-            "CHAR" | "CHARACTER" | "NCHAR" => {
+            "CHAR" | "CHARACTER" | "NCHAR" | "BPCHAR"
+                if name != "BPCHAR"
+                    || self.config.dialect == Some(crate::DialectType::PostgreSQL) =>
+            {
                 let is_nchar = name == "NCHAR";
                 // SQL standard: CHARACTER LARGE OBJECT → CLOB/TEXT
                 if self.match_identifier("LARGE") && self.match_identifier("OBJECT") {
@@ -47065,6 +47068,13 @@ impl Parser {
                         };
                         return Ok(DataType::Custom { name });
                     }
+                    let length = if name != "BPCHAR"
+                        && self.config.dialect == Some(crate::DialectType::PostgreSQL)
+                    {
+                        Some(length.unwrap_or(1))
+                    } else {
+                        length
+                    };
                     Ok(DataType::Char { length })
                 }
             }

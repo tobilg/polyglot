@@ -33,3 +33,18 @@ fn postgres_char_defaults_to_one_character_but_bpchar_has_no_width() {
     assert!(!pg("SELECT 'foo'::bpchar = 'foo  '").contains("substringUTF8"));
     assert!(!pg("SELECT 'foo'::varchar = 'foo  '").contains("trimRight"));
 }
+
+#[test]
+fn standard_cast_uses_the_same_postgres_width_as_double_colon() {
+    for ty in ["CHAR", "CHARACTER"] {
+        let sql = format!("SELECT CAST('foo' AS {ty}) = 'f'");
+        assert!(pg(&sql).contains("substringUTF8(CAST('foo' AS Nullable(String)), 1, 1)"));
+        let roundtrip = transpile(&sql, DialectType::PostgreSQL, DialectType::PostgreSQL).unwrap();
+        assert!(roundtrip[0].contains("AS CHAR(1)"), "{roundtrip:?}");
+    }
+    assert!(pg("SELECT CAST('foo' AS CHAR(2)) = 'fo'").contains(", 1, 2)"));
+    assert_eq!(
+        pg("SELECT CAST('foo' AS BPCHAR) = 'foo'"),
+        "SELECT trimRight(CAST('foo' AS Nullable(String))) = trimRight('foo')"
+    );
+}
