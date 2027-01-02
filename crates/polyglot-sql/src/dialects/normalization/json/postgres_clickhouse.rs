@@ -16,6 +16,10 @@ fn text(e: &Expression) -> Option<&str> {
     None
 }
 
+fn as_text_document(doc: Expression) -> Expression {
+    call("CAST", vec![doc, Expression::string("Nullable(String)")])
+}
+
 fn document(e: &Expression) -> Expression {
     match e {
         Expression::Cast(c)
@@ -25,6 +29,9 @@ fn document(e: &Expression) -> Expression {
             c.this.clone()
         }
         Expression::ParseJson(f) if text(&f.this).is_some() => f.this.clone(),
+        // JSONType and JSONExtract* operate on serialized text. A column
+        // can be native JSON or an already serialized nullable string.
+        Expression::Column(_) => as_text_document(e.clone()),
         _ => e.clone(),
     }
 }
@@ -362,7 +369,11 @@ fn extract_path(doc: Expression, path: Vec<Expression>, as_text: bool) -> Option
                 "array",
                 indices.into_iter().map(Expression::number).collect(),
             ),
-            call("CAST", vec![doc, Expression::string("Nullable(String)")]),
+            if matches!(&doc, Expression::Function(f) if f.name == "CAST") {
+                doc
+            } else {
+                as_text_document(doc)
+            },
         ],
     );
     Some(if as_text {
@@ -411,7 +422,7 @@ fn top_keys(e: &Expression) -> Option<Expression> {
         });
     }
     // Only duplicate a column reference, never a volatile expression.
-    if !matches!(doc, Expression::Column(_)) {
+    if !matches!(e, Expression::Column(_)) {
         return None;
     }
     let kind = call("JSONType", vec![doc.clone()]);

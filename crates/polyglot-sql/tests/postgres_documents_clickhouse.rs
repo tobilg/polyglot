@@ -14,11 +14,11 @@ fn integer_arrows_do_not_select_object_members() {
     );
     assert_eq!(
         pg("SELECT j ->> -1"),
-        "SELECT JSONExtract(arrayElementOrNull(JSONExtractArrayRaw(j), -1), 'Nullable(String)')"
+        "SELECT JSONExtract(arrayElementOrNull(JSONExtractArrayRaw(CAST(j, 'Nullable(String)')), -1), 'Nullable(String)')"
     );
     assert_eq!(
         pg("SELECT j ->> '0'"),
-        "SELECT JSONExtract(j, '0', 'Nullable(String)')"
+        "SELECT JSONExtract(CAST(j, 'Nullable(String)'), '0', 'Nullable(String)')"
     );
 }
 
@@ -39,11 +39,11 @@ fn inspecting_json_preserves_the_document_text() {
     );
     assert_eq!(
         pg("SELECT j #> '{a,b}'"),
-        "SELECT nullIf(JSONExtractRaw(j, 'a', 'b'), '')"
+        "SELECT nullIf(JSONExtractRaw(CAST(j, 'Nullable(String)'), 'a', 'b'), '')"
     );
     assert_eq!(
         pg("SELECT jsonb_extract_path_text(j, 'a.b', 'c')"),
-        "SELECT JSONExtract(j, 'a.b', 'c', 'Nullable(String)')"
+        "SELECT JSONExtract(CAST(j, 'Nullable(String)'), 'a.b', 'c', 'Nullable(String)')"
     );
 }
 
@@ -146,4 +146,23 @@ fn bytea_uses_hex_output_before_json_serialization() {
         pg("SELECT to_json('abc'::text)"),
         "SELECT toJSONString('abc'::Nullable(String))"
     );
+}
+
+#[test]
+fn inspect_native_json_columns_as_text() {
+    for (expression, function) in [
+        ("j ? 'a'", "JSONExtractKeys"),
+        ("j ?| ARRAY['a','z']", "JSONExtractKeys"),
+        ("j ?& ARRAY['a']", "JSONExtractKeys"),
+        ("jsonb_typeof(j)", "JSONType"),
+        ("json_array_length(j)", "JSONLength"),
+        ("j -> 0", "JSONExtractArrayRaw"),
+    ] {
+        let sql = format!(r#"SELECT {expression} FROM (SELECT '{{"a":1}}'::jsonb AS j) AS t"#);
+        let out = pg(&sql);
+        assert!(
+            out.contains(&format!("{function}(CAST(j, 'Nullable(String)'))")),
+            "{out}"
+        );
+    }
 }
