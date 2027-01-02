@@ -5210,8 +5210,9 @@ impl Parser {
                 // Wrap result in Paren to preserve the outer parentheses when needed
                 // Cases:
                 // - ((SELECT 1)) -> Paren(Subquery(Select)) - inner was subquery of SELECT, wrap in Paren
-                // - ((SELECT 1) UNION (SELECT 2)) -> Subquery(Union) - recursive call handled set op, don't add Paren
-                // - A set operation parsed at this level needs its own derived-table scope.
+                // - ((SELECT 1) UNION (SELECT 2)) -> the set operation is parsed at this level
+                //   (had_set_operation) and needs its own derived-table scope.
+                // - (((SELECT 1) UNION SELECT 2)) -> Subquery(Union) from the recursive call, don't add Paren
                 // - (((SELECT 1) UNION SELECT 2) ORDER BY x) -> Subquery with modifiers_inside=true
                 let had_modifiers = matches!(&result, Expression::Subquery(s) if s.order_by.is_some() || s.limit.is_some() || s.offset.is_some());
                 let result_is_subquery_of_set_op = matches!(&result, Expression::Subquery(s) if matches!(&s.this, Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_)));

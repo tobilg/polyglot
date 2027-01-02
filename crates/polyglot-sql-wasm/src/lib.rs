@@ -4461,7 +4461,7 @@ mod tests {
     #[test]
     fn test_ast_qualify_tables() {
         let ast = parse_first_ast(
-            "SELECT * FROM (SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1)",
+            "SELECT * FROM ((SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1))",
         );
         let result = ast_qualify_tables(&ast, "{}");
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();

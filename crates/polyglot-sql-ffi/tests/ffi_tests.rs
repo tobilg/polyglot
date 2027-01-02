@@ -865,7 +865,7 @@ fn test_parse_generate_postgres_prepare_and_execute() {
 #[test]
 fn test_qualify_tables_ast_transform() {
     let sql =
-        c("SELECT * FROM (SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1)");
+        c("SELECT * FROM ((SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1))");
     let dialect = c("generic");
 
     let (parse_status, parse_data, parse_error) =

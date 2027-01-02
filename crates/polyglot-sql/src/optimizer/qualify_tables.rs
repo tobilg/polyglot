@@ -853,6 +853,12 @@ mod tests {
             sql,
             "SELECT * FROM (SELECT * FROM tab_1 AS _0) AS _1 UNION ALL SELECT * FROM (SELECT * FROM tab_1 AS _2) AS _3"
         );
+
+        // The explicit `SELECT * FROM (<set operation>)` wrapper is flattened to the same result.
+        let wrapped = parse(
+            "SELECT * FROM ((SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1))",
+        );
+        assert_eq!(gen(&qualify_tables(wrapped, &options)), sql);
     }
 
     #[test]

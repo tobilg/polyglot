@@ -937,7 +937,7 @@ describe('Column and Table Renaming', () => {
   describe('qualifyTables()', () => {
     it('should qualify union derived-table operands with stable aliases', () => {
       const ast = parseFirst(
-        'SELECT * FROM (SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1)',
+        'SELECT * FROM ((SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1))',
       );
       const newAst = qualifyTables(ast);
       const sql = toSql(newAst);

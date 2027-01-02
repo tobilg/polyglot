@@ -3,7 +3,7 @@ import polyglot_sql
 
 def test_qualify_tables_flattens_union_derived_tables():
     ast = polyglot_sql.parse_one(
-        "SELECT * FROM (SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1)"
+        "SELECT * FROM ((SELECT * FROM tab_1) UNION ALL SELECT * FROM (SELECT * FROM tab_1))"
     )
 
     qualified = polyglot_sql.qualify_tables(ast)
