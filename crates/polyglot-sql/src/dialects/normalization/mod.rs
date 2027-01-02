@@ -96,7 +96,7 @@ pub(super) fn normalize(
         operators::resolve_postgres_division_columns(&mut expr);
     }
 
-    let expr = transform_recursive(expr, &|mut e| {
+    let normalize_node = |mut e: Expression| -> Result<Expression> {
         if target == DialectType::DuckDB
             && matches!(source, DialectType::SQLite | DialectType::ClickHouse)
         {
@@ -125,6 +125,12 @@ pub(super) fn normalize(
 
         if let Some(rewritten) = temporal::normalize_source_calendar(&e, &context)? {
             return Ok(rewritten);
+        }
+
+        if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            if let Some(rewritten) = collections::postgres_clickhouse::rewrite(&e) {
+                return Ok(rewritten);
+            }
         }
 
         if matches!(source, DialectType::DataFusion) && matches!(target, DialectType::DuckDB) {
@@ -4205,6 +4211,20 @@ pub(super) fn normalize(
         };
 
         Ok(outcome.into_expression())
+    };
+
+    let expr = transform_recursive(expr, &|e| {
+        // The shared dialect walker treats these two nodes as leaves. Visit
+        // their arguments only for this dialect pair, using the same rules
+        // as in a projection (including casts and nested array functions).
+        if source == DialectType::PostgreSQL
+            && target == DialectType::ClickHouse
+            && matches!(e, Expression::Cardinality(_) | Expression::ArrayAppend(_))
+        {
+            crate::traversal::transform_all(e, &normalize_node)
+        } else {
+            normalize_node(e)
+        }
     })?;
 
     // Division that was fractional in the source must stay fractional in SQLite,

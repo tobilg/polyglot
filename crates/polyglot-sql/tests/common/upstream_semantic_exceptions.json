@@ -115,6 +115,14 @@
   {
     "source": "postgres",
     "target": "clickhouse",
+    "sql": "ARRAY_LENGTH(arr, 1)",
+    "upstream_expected": "LENGTH(arr)",
+    "reason": "PostgreSQL returns NULL for an empty array's first dimension. ClickHouse length([]) returns 0. Preserve the NULL while keeping the length of nonempty arrays. https://www.postgresql.org/docs/current/functions-array.html",
+    "vendor_expected": "nullIf(length(arr), 0)"
+  },
+  {
+    "source": "postgres",
+    "target": "clickhouse",
     "sql": "SELECT JSON_EXTRACT_PATH_TEXT(x, k1, k2, k3) FROM t",
     "upstream_expected": "SELECT JSONExtractString(x, k1, k2, k3) FROM t",
     "reason": "JSONExtractString changes absent paths and JSON null from SQL NULL to empty strings."
