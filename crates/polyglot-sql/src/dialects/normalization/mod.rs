@@ -135,6 +135,12 @@ pub(super) fn normalize(
         }
 
         if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            // VALUES rows are leaves for the shared normalization walker.
+            if matches!(e, Expression::Values(_)) {
+                return crate::traversal::transform_all(e, &|node| {
+                    Ok(types::postgres_numeric::rewrite(&node).unwrap_or(node))
+                });
+            }
             if let Some(rewritten) = types::postgres_numeric::rewrite(&e) {
                 return Ok(rewritten);
             }

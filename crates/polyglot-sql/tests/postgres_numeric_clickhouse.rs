@@ -49,3 +49,33 @@ fn integer_masks_handle_fill_zero_padding_and_overflow() {
     assert!(!pg("SELECT to_char(10, 'FM99')").contains("leftPad"));
     assert!(!pg("SELECT to_char(x, '999.99')").contains("leftPad"));
 }
+
+#[test]
+fn retain_decimal_scale_in_values_rows() {
+    let out = pg("SELECT x FROM (VALUES (0.1::numeric), (CAST(0.2 AS decimal))) AS t(x)");
+    assert_eq!(out.matches("Decimal(18, 1)").count(), 2, "{out}");
+}
+
+#[test]
+fn decimal_remainder_scales_the_integer_operand() {
+    for sql in [
+        "SELECT 2.5::numeric % 2",
+        "SELECT mod(2.5::numeric, 2)",
+        "SELECT -2.5::numeric(10,1) % 2",
+    ] {
+        let out = pg(sql);
+        assert!(
+            out.contains("modulo(") && out.contains("toDecimal128(2, 1)"),
+            "{out}"
+        );
+    }
+    assert!(pg("SELECT 4.55::numeric % (-2)").contains("toDecimal128((-2), 2)"));
+    assert!(pg("SELECT 5 % 2.51::numeric").contains("modulo(toDecimal128(5, 2)"));
+    for sql in [
+        "SELECT 7 % 2",
+        "SELECT 2.5::numeric % x",
+        "SELECT 5.1::numeric % 2.5::numeric",
+    ] {
+        assert!(!pg(sql).contains("toDecimal128"));
+    }
+}

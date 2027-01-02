@@ -18,6 +18,14 @@ pub(in crate::dialects::normalization) fn rewrite(e: &Expression) -> Option<Expr
         {
             decimal(c)
         }
+        Expression::Mod(op) => remainder(&op.left, &op.right),
+        Expression::ModFunc(f) => remainder(&f.this, &f.expression),
+        Expression::Function(f) if f.name.eq_ignore_ascii_case("MOD") => {
+            let [a, b] = f.args.as_slice() else {
+                return None;
+            };
+            remainder(a, b)
+        }
         Expression::ToNumber(n)
             if n.nlsparam.is_none()
                 && n.precision.is_none()
@@ -137,6 +145,7 @@ fn to_number(value: &Expression, fmt: &str) -> Option<Expression> {
 fn integer(e: &Expression) -> bool {
     match e {
         Expression::Neg(op) => integer(&op.this),
+        Expression::Paren(p) => integer(&p.this),
         Expression::Literal(l) => {
             matches!(l.as_ref(),Literal::Number(s) if s.parse::<i64>().is_ok())
         }
@@ -150,6 +159,46 @@ fn integer(e: &Expression) -> bool {
         }
         _ => false,
     }
+}
+
+// With a decimal and an integer, ClickHouse can take the remainder of
+// the unscaled coefficients (2.5 % 2 becomes 0.1). Give both operands the
+// same scale and leave room for every digit of a signed 64-bit integer.
+fn remainder(a: &Expression, b: &Expression) -> Option<Expression> {
+    fn scale(e: &Expression) -> Option<u32> {
+        match e {
+            Expression::Neg(n) => scale(&n.this),
+            Expression::Paren(p) => scale(&p.this),
+            Expression::Cast(c) => match c.to {
+                DataType::Decimal { scale: Some(s), .. } if s > 0 => Some(s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let (decimal, whole, reverse) = if integer(b) {
+        (a, b, false)
+    } else if integer(a) {
+        (b, a, true)
+    } else {
+        return None;
+    };
+    let s = scale(decimal)?;
+    let convert = match s {
+        1..=19 => "toDecimal128",
+        20..=57 => "toDecimal256",
+        _ => return None,
+    };
+    let scaled = call(
+        convert,
+        vec![whole.clone(), Expression::number(i64::from(s))],
+    );
+    let args = if reverse {
+        vec![scaled, decimal.clone()]
+    } else {
+        vec![decimal.clone(), scaled]
+    };
+    Some(call("modulo", args))
 }
 
 // Integer 9/0 masks reserve one sign position (unless FM is specified).
