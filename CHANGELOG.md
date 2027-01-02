@@ -4,6 +4,113 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.14] - 2027-01-02
+
+### Added
+
+- Rust's `SelectBuilder` now accepts aliased tables and subqueries as join
+  targets through `.join_expr()`, `.left_join_expr()`, `.right_join_expr()`,
+  `.full_join_expr()`, and `.cross_join_expr()`.
+  ([#641](https://github.com/tobilg/polyglot/issues/641))
+- Rust's `scalar(query)` helper wraps a query as a scalar subquery without
+  an alias for use in comparisons, function arguments, and other expressions.
+  ([#642](https://github.com/tobilg/polyglot/issues/642))
+- Rust's `InsertBuilder` now supports MySQL's `ON DUPLICATE KEY UPDATE`
+  through `.on_duplicate_key_update()`. Repeated calls append assignments.
+  ([#643](https://github.com/tobilg/polyglot/issues/643))
+- Teradata now parses conversion suffixes such as `amount (DECIMAL(10, 2))`
+  as casts and recognizes `FORMAT`, `TITLE`, and `NAMED` phrases, including
+  after `DATE` and `TIME`.
+  ([#644](https://github.com/tobilg/polyglot/issues/644))
+- Spark and Databricks now support a `WINDOW` clause on an entire `UNION`,
+  `INTERSECT`, or `EXCEPT` when the last branch is parenthesized. A window
+  after a bare `SELECT` still belongs to that branch.
+  ([#671](https://github.com/tobilg/polyglot/pull/671))
+- PostgreSQL now parses typed literals such as `int4 '7'`, `bool 'yes'`,
+  and `TIME WITH TIME ZONE '12:34:56+05'`.
+  ([#664](https://github.com/tobilg/polyglot/pull/664),
+  [#673](https://github.com/tobilg/polyglot/pull/673))
+
+### Changed
+
+- Rust struct literals for `Union`, `Intersect`, and `Except` now require a
+  `windows` field. Set it to `None` for queries without a `WINDOW` clause.
+  Existing serialized expressions without this field still deserialize.
+  ([#671](https://github.com/tobilg/polyglot/pull/671))
+- Exhaustive Rust matches on `Expression` must now handle `TitlePhrase` and
+  `NamedPhrase`. Both nodes are also available in Python.
+  ([#644](https://github.com/tobilg/polyglot/issues/644))
+- Dialects now share the recursive SQL transformation code, reducing the
+  size of compiled libraries that include multiple dialects.
+  ([#670](https://github.com/tobilg/polyglot/pull/670))
+
+### Fixed
+
+- A `UNION`, `INTERSECT`, or `EXCEPT` after an unaliased subquery in `FROM`
+  or `JOIN` now applies to the enclosing query. Set operations also preserve
+  `DISTRIBUTE BY`, `CLUSTER BY`, and `SORT BY` before `LIMIT`.
+  ([#646](https://github.com/tobilg/polyglot/pull/646))
+- PostgreSQL recursive CTEs now reject duplicate `SEARCH` or `CYCLE` clauses
+  and require `SEARCH` to come first when both are present.
+  ([#662](https://github.com/tobilg/polyglot/pull/662))
+- BigQuery `SAFE_CAST` now translates to ClickHouse `TRY_CAST` for scalar
+  targets. Array and map targets continue to use `CAST`.
+  ([#647](https://github.com/tobilg/polyglot/pull/647))
+- ClickHouse SQL now spells out `ALL` or `DISTINCT` for `INTERSECT` and
+  `EXCEPT` so server defaults cannot change the number of duplicate rows.
+  ([#648](https://github.com/tobilg/polyglot/pull/648))
+
+#### PostgreSQL to ClickHouse
+
+- Row comparisons now use tuples, and row-level `IS NULL` and `IS NOT NULL`
+  check every field. A row with both null and non-null fields satisfies
+  neither predicate.
+  ([#649](https://github.com/tobilg/polyglot/pull/649))
+- Array casts now convert individual elements. Array operations preserve
+  dimensions, element order, and nulls, including in `ARRAY_REMOVE` and
+  comparisons with `ANY` or `ALL`.
+  ([#651](https://github.com/tobilg/polyglot/pull/651),
+  [#652](https://github.com/tobilg/polyglot/pull/652),
+  [#656](https://github.com/tobilg/polyglot/pull/656))
+- JSON lookups now distinguish literal keys such as `'0'` from array indexes
+  and JSON `null` from SQL `NULL`. Translation also covers JSON inspection,
+  subscripts, nested paths, and top-level key existence tests.
+  ([#653](https://github.com/tobilg/polyglot/pull/653),
+  [#658](https://github.com/tobilg/polyglot/pull/658))
+- Integer division now truncates correctly through nested expressions.
+  Bitwise operations preserve signed widths, remainders by `-1` avoid
+  overflow, and unused `CASE` branches no longer trigger integer division
+  by zero.
+  ([#663](https://github.com/tobilg/polyglot/pull/663),
+  [#665](https://github.com/tobilg/polyglot/pull/665),
+  [#666](https://github.com/tobilg/polyglot/pull/666),
+  [#669](https://github.com/tobilg/polyglot/pull/669))
+- Decimal literals retain their scale, including in `VALUES` rows.
+  `TO_NUMBER` and `TO_CHAR` now translate simple numeric format masks.
+  ([#661](https://github.com/tobilg/polyglot/pull/661))
+- Escape strings, boolean literals, and `bytea` literals now preserve their
+  values. Hex and Base64 conversions, `MD5`, trimming, and concatenation
+  preserve PostgreSQL output. String positions and lengths now count
+  characters, bytes, or bits according to the input type.
+  ([#650](https://github.com/tobilg/polyglot/pull/650),
+  [#659](https://github.com/tobilg/polyglot/pull/659),
+  [#664](https://github.com/tobilg/polyglot/pull/664),
+  [#667](https://github.com/tobilg/polyglot/pull/667),
+  [#668](https://github.com/tobilg/polyglot/pull/668))
+- `SPLIT_PART` now supports negative field indexes. Regular expressions
+  support case-insensitive matching and capture groups. `REGEXP_REPLACE`
+  honors the start position and occurrence and replaces only the first
+  match by default.
+  ([#654](https://github.com/tobilg/polyglot/pull/654),
+  [#657](https://github.com/tobilg/polyglot/pull/657),
+  [#672](https://github.com/tobilg/polyglot/pull/672))
+- `TO_DATE`, `TO_TIMESTAMP`, and `TO_CHAR` now translate supported date
+  and time formats, including ISO weeks and fractional seconds. Extracting
+  fields from `TIMETZ` literals keeps local clock values separate from the
+  UTC offset.
+  ([#660](https://github.com/tobilg/polyglot/pull/660),
+  [#673](https://github.com/tobilg/polyglot/pull/673))
+
 ## [0.14.13] - 2026-12-29
 
 ### Added
@@ -2831,6 +2938,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
+[0.14.14]: https://github.com/tobilg/polyglot/compare/v0.14.13...v0.14.14
 [0.14.13]: https://github.com/tobilg/polyglot/compare/v0.14.12...v0.14.13
 [0.14.12]: https://github.com/tobilg/polyglot/compare/v0.14.11...v0.14.12
 [0.14.11]: https://github.com/tobilg/polyglot/compare/v0.14.10...v0.14.11
