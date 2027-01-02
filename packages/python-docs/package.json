@@ -1,6 +1,6 @@
 {
   "name": "@polyglot-sql/python-docs",
-  "version": "0.14.13",
+  "version": "0.14.14",
   "private": true,
   "type": "module",
   "scripts": {
