@@ -130,6 +130,20 @@ pub(super) fn rewrite(f: &Function) -> Option<Expression> {
                 vec![Expression::string(pattern), s.clone()],
             ))
         }
+        ("REGEXP_REPLACE", [s, pat, repl, args @ ..])
+            if !f.quoted
+                && f.qualified_name.is_empty()
+                && args.len() <= 3
+                && !args.is_empty()
+                && (args.len() > 1
+                    || matches!(&args[0], Expression::Null(_))
+                    || index(args.first(), 1).is_some()) =>
+        {
+            if f.args.iter().any(|e| matches!(e, Expression::Null(_))) {
+                return Some(Expression::Null(Null));
+            }
+            replace_from(s, text(pat)?, text(repl)?, args)
+        }
         ("REGEXP_REPLACE", [s, pattern, replacement, flags @ ..]) if flags.len() <= 1 => {
             let (pattern, global) = regexp(text(pattern)?, flags, true)?;
             let replacement = text(replacement)?;
@@ -185,6 +199,78 @@ pub(super) fn rewrite(f: &Function) -> Option<Expression> {
         }
         _ => None,
     }
+}
+
+// PostgreSQL 15 added a one-based character start and an optional occurrence.
+// An explicit occurrence overrides 'g', with zero meaning all matches.
+fn replace_from(
+    s: &Expression,
+    raw: &str,
+    replacement: &str,
+    args: &[Expression],
+) -> Option<Expression> {
+    let start = index(args.first(), 1)?;
+    let occurrence = index(args.get(1), 1)?;
+    // Splitting the input must not move an anchor or introduce a new
+    // zero-width match. Only repeat literal inputs or column references.
+    if start == 0
+        || raw.is_empty()
+        || raw.contains(['^', '$', '?', '*', '{', '}', '\\'])
+        || raw.contains("()")
+        || !matches!(s, Expression::Literal(_) | Expression::Column(_))
+    {
+        return None;
+    }
+    let (pattern, _) = regexp(raw, args.get(2..).unwrap_or_default(), true)?;
+    if pattern.is_empty() {
+        return None;
+    }
+    let replacement = Expression::string(replacement_text(replacement)?);
+    let n = Expression::number;
+    let suffix = if start == 1 {
+        s.clone()
+    } else {
+        call("substringUTF8", vec![s.clone(), n(start)])
+    };
+    let replace = |input| {
+        call(
+            if occurrence == 0 {
+                "replaceRegexpAll"
+            } else {
+                "replaceRegexpOne"
+            },
+            vec![input, Expression::string(&pattern), replacement.clone()],
+        )
+    };
+    let result = if occurrence <= 1 {
+        replace(suffix)
+    } else {
+        // regexpPosition returns a byte index. Keep both slices in bytes,
+        // and use the end of the string if the requested match is absent.
+        // Unlike replaceRegexpOne, regexpPosition defaults to dot excluding LF.
+        let pos = call(
+            "regexpPosition",
+            vec![
+                suffix.clone(),
+                Expression::string(format!("(?s){pattern}")),
+                n(1),
+                n(occurrence),
+            ],
+        );
+        let end = call("plus", vec![call("length", vec![suffix.clone()]), n(1)]);
+        let pos = call("ifNull", vec![call("nullIf", vec![pos, n(0)]), end]);
+        let prefix = call(
+            "substring",
+            vec![suffix.clone(), n(1), call("minus", vec![pos.clone(), n(1)])],
+        );
+        let tail = call("substring", vec![suffix, pos]);
+        call("concat", vec![prefix, replace(tail)])
+    };
+    if start == 1 {
+        return Some(result);
+    }
+    let prefix = call("substringUTF8", vec![s.clone(), n(1), n(start - 1)]);
+    Some(call("concat", vec![prefix, result]))
 }
 
 fn split(s: &Expression, sep: &str) -> Expression {
