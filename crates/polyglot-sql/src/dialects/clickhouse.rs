@@ -8,7 +8,7 @@ use super::{DialectImpl, DialectType};
 use crate::error::Result;
 #[cfg(feature = "transpile")]
 use crate::expressions::{
-    AggregateFunction, BinaryOp, Case, Cast, Expression, Function, In, IsNull, LikeOp,
+    AggregateFunction, BinaryOp, Case, Cast, DataType, Expression, Function, In, IsNull, LikeOp,
     MapConstructor, Paren, UnaryOp,
 };
 #[cfg(feature = "generate")]
@@ -149,12 +149,16 @@ impl DialectImpl for ClickHouseDialect {
         };
 
         match expr {
-            // ClickHouse 26.10 has native TRY_CAST; converting it to CAST loses
-            // its error-to-NULL behavior (vendor fixture 05316_trino_compatible_syntax).
-            Expression::TryCast(c) => Ok(Expression::TryCast(c)),
-
-            // SafeCast -> CAST in ClickHouse
-            Expression::SafeCast(c) => Ok(Expression::Cast(c)),
+            // TRY_CAST needs a nullable result. ClickHouse cannot wrap an
+            // Array or Map in Nullable, so retain the existing CAST for them.
+            Expression::SafeCast(c)
+                if matches!(c.to, DataType::Array { .. } | DataType::Map { .. }) =>
+            {
+                Ok(Expression::Cast(c))
+            }
+            // ClickHouse 26.10 has native TRY_CAST. Even a CAST to Nullable(Bool)
+            // can throw on invalid input instead of returning NULL.
+            Expression::SafeCast(c) => Ok(Expression::TryCast(c)),
 
             // CountIf is native in ClickHouse (lowercase)
             Expression::CountIf(f) => Ok(Expression::Function(Box::new(Function::new(

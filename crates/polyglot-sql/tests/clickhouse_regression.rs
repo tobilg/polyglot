@@ -495,6 +495,25 @@ fn clickhouse_parses_newer_select_tolerance_shapes() {
 }
 
 #[test]
+fn clickhouse_uses_try_cast_for_bigquery_safe_cast() {
+    let sql = "SELECT SAFE_CAST('bad' AS BOOL), SAFE_CAST(1e30 AS INT64), CAST(x AS INT64) FROM t";
+    let output =
+        polyglot_sql::transpile(sql, DialectType::BigQuery, DialectType::ClickHouse).unwrap();
+    assert_eq!(output[0], "SELECT TRY_CAST('bad' AS Nullable(Bool)), TRY_CAST(1e30 AS Nullable(Int64)), CAST(x AS Nullable(Int64)) FROM t");
+}
+
+#[test]
+fn clickhouse_safe_cast_keeps_non_nullable_containers() {
+    let sql = "SELECT SAFE_CAST([1,2] AS ARRAY<STRING>), SAFE_CAST(['1'] AS ARRAY<INT64>)";
+    let output =
+        polyglot_sql::transpile(sql, DialectType::BigQuery, DialectType::ClickHouse).unwrap();
+    assert_eq!(
+        output[0],
+        "SELECT CAST([1, 2] AS Array(Nullable(String))), CAST(['1'] AS Array(Nullable(Int64)))"
+    );
+}
+
+#[test]
 fn clickhouse_foreign_typed_nulls_have_consistent_nullable_scalar_types() {
     let sql = "SELECT CAST(NULL AS VARCHAR) AS s, CAST(NULL AS BIGINT) AS i, CAST(NULL AS DATE) AS d, CAST(NULL AS DOUBLE) AS f, CAST(NULL AS BOOLEAN) AS b";
     for source in [
