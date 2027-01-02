@@ -151,6 +151,26 @@ fn builder_identifier(name: &str) -> Identifier {
     }
 }
 
+/// Fold `table AS alias` into the table reference itself, the shape the parser
+/// produces for an aliased join target.
+fn builder_join_source(source: Expression) -> Expression {
+    match source {
+        Expression::Alias(alias)
+            if alias.column_aliases.is_empty()
+                && matches!(&alias.this, Expression::Table(table) if table.alias.is_none()) =>
+        {
+            let Alias { this, alias, .. } = *alias;
+            let Expression::Table(mut table) = this else {
+                unreachable!("guard matched a table reference")
+            };
+            table.alias = Some(alias);
+            table.alias_explicit_as = true;
+            Expression::Table(table)
+        }
+        other => other,
+    }
+}
+
 fn builder_table_ref(name: &str) -> TableRef {
     let parts: Vec<&str> = name.split('.').collect();
 
@@ -1424,9 +1444,17 @@ impl SelectBuilder {
     }
 
     fn join_with_kind(self, table_name: &str, on: Option<Expr>, kind: JoinKind) -> Self {
+        self.join_source_with_kind(
+            Expression::Table(Box::new(builder_table_ref(table_name))),
+            on,
+            kind,
+        )
+    }
+
+    fn join_source_with_kind(self, source: Expression, on: Option<Expr>, kind: JoinKind) -> Self {
         let join = Join {
             kind,
-            this: Expression::Table(Box::new(builder_table_ref(table_name))),
+            this: builder_join_source(source),
             on: on.map(|expression| expression.0),
             using: Vec::new(),
             use_inner_keyword: false,
@@ -1502,6 +1530,49 @@ impl SelectBuilder {
     /// Add a `LEFT JOIN` clause with the given ON condition.
     pub fn left_join(self, table_name: &str, on: Expr) -> Self {
         self.join_with_kind(table_name, Some(on), JoinKind::Left)
+    }
+
+    /// Add an inner `JOIN` clause whose target is an arbitrary expression.
+    ///
+    /// Use this instead of [`SelectBuilder::join()`] when the joined source is not a
+    /// plain table name -- for example an aliased [`table()`] or a [`subquery()`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use polyglot_sql::builder::*;
+    ///
+    /// let sql = select(["r.id", "d.title"])
+    ///     .from_expr(table("resources").alias("r"))
+    ///     .join_expr(table("discussions").alias("d"), col("d.id").eq(col("r.key")))
+    ///     .to_sql();
+    /// assert_eq!(
+    ///     sql,
+    ///     "SELECT r.id, d.title FROM resources AS r JOIN discussions AS d ON d.id = r.key"
+    /// );
+    /// ```
+    pub fn join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Inner)
+    }
+
+    /// Add a `LEFT JOIN` clause whose target is an arbitrary expression.
+    pub fn left_join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Left)
+    }
+
+    /// Add a `RIGHT JOIN` clause whose target is an arbitrary expression.
+    pub fn right_join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Right)
+    }
+
+    /// Add a `FULL JOIN` clause whose target is an arbitrary expression.
+    pub fn full_join_expr(self, source: Expr, on: Expr) -> Self {
+        self.join_source_with_kind(source.0, Some(on), JoinKind::Full)
+    }
+
+    /// Add a `CROSS JOIN` clause whose target is an arbitrary expression.
+    pub fn cross_join_expr(self, source: Expr) -> Self {
+        self.join_source_with_kind(source.0, None, JoinKind::Cross)
     }
 
     /// Add a predicate to the WHERE clause, combining repeated calls with `AND`.
@@ -3416,6 +3487,58 @@ mod tests {
             .qualify(col("rn").eq(lit(1)))
             .to_sql();
         assert_eq!(sql, "SELECT id, name FROM users QUALIFY rn = 1");
+    }
+
+    #[test]
+    fn test_join_expr_with_aliased_tables() {
+        let query = select(["r.id", "d.title", "p.id"])
+            .from_expr(table("tenantdb.authz_resources").alias("r"))
+            .join_expr(
+                table("tenantdb.discussions").alias("d"),
+                col("d.id").eq(col("r.resource_key")),
+            )
+            .left_join_expr(
+                table("tenantdb.posts").alias("p"),
+                col("p.discussion_id").eq(col("d.id")),
+            );
+        assert_eq!(
+            query.to_sql(),
+            "SELECT r.id, d.title, p.id FROM tenantdb.authz_resources AS r \
+             JOIN tenantdb.discussions AS d ON d.id = r.resource_key \
+             LEFT JOIN tenantdb.posts AS p ON p.discussion_id = d.id"
+        );
+
+        let sql = select(["*"])
+            .from("a")
+            .right_join_expr(table("b").alias("x"), col("a.id").eq(col("x.id")))
+            .full_join_expr(table("c").alias("y"), col("a.id").eq(col("y.id")))
+            .cross_join_expr(table("d").alias("z"))
+            .join_expr(
+                subquery(select(["id"]).from("e"), "s"),
+                col("a.id").eq(col("s.id")),
+            )
+            .to_sql();
+        assert_eq!(
+            sql,
+            "SELECT * FROM a RIGHT JOIN b AS x ON a.id = x.id \
+             FULL JOIN c AS y ON a.id = y.id CROSS JOIN d AS z \
+             JOIN (SELECT id FROM e) AS s ON a.id = s.id"
+        );
+    }
+
+    #[test]
+    fn test_join_expr_alias_matches_parsed_ast() {
+        let built = select(["d.id"])
+            .from("r")
+            .join_expr(table("discussions").alias("d"), col("d.id").eq(col("r.id")))
+            .build();
+        let parsed = Parser::parse_sql("SELECT d.id FROM r JOIN discussions AS d ON d.id = r.id")
+            .unwrap()
+            .remove(0);
+        let (Expression::Select(built), Expression::Select(parsed)) = (built, parsed) else {
+            panic!("expected SELECT statements");
+        };
+        assert_eq!(built.joins[0].this, parsed.joins[0].this);
     }
 
     #[test]
