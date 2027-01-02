@@ -2057,6 +2057,15 @@ fn postgres_integer_alternatives<'a>(
     widest
 }
 
+fn postgres_nullif_integer_type(left: &Expression, right: &Expression) -> Option<(u8, DataType)> {
+    // NULLIF returns the first operand after resolving the comparison.
+    // A numeric operand can promote an integer, e.g. NULLIF(7, 0.5).
+    if !matches!(right, Expression::Null(_)) {
+        expression_integer_type(right, DialectType::PostgreSQL)?;
+    }
+    expression_integer_type(left, DialectType::PostgreSQL)
+}
+
 fn expression_integer_type(expression: &Expression, source: DialectType) -> Option<(u8, DataType)> {
     match expression {
         Expression::Cast(cast) | Expression::TryCast(cast) | Expression::SafeCast(cast) => {
@@ -2077,6 +2086,38 @@ fn expression_integer_type(expression: &Expression, source: DialectType) -> Opti
             }
             _ => None,
         },
+        Expression::Count(_) if source == DialectType::PostgreSQL => {
+            canonical_integer_type(&DataType::BigInt { length: None })
+        }
+        Expression::Sum(f) if source == DialectType::PostgreSQL => {
+            // SUM(smallint/int) returns bigint, but SUM(bigint) returns numeric.
+            match expression_integer_type(&f.this, source)?.1 {
+                DataType::SmallInt { .. } | DataType::Int { .. } => {
+                    canonical_integer_type(&DataType::BigInt { length: None })
+                }
+                _ => None,
+            }
+        }
+        Expression::Max(f) | Expression::Min(f) if source == DialectType::PostgreSQL => {
+            expression_integer_type(&f.this, source)
+        }
+        Expression::Function(f)
+            if source == DialectType::PostgreSQL
+                && !f.quoted
+                && f.qualified_name.is_empty()
+                && f.name.eq_ignore_ascii_case("NULLIF") =>
+        {
+            let [left, right] = f.args.as_slice() else {
+                return None;
+            };
+            postgres_nullif_integer_type(left, right)
+        }
+        Expression::NullIf(f) if source == DialectType::PostgreSQL => {
+            postgres_nullif_integer_type(&f.this, &f.expression)
+        }
+        Expression::Nullif(f) if source == DialectType::PostgreSQL => {
+            postgres_nullif_integer_type(&f.this, &f.expression)
+        }
         Expression::Abs(f) if source == DialectType::PostgreSQL => {
             expression_integer_type(&f.this, source)
         }
@@ -2117,6 +2158,22 @@ fn expression_integer_type(expression: &Expression, source: DialectType) -> Opti
             let right = expression_integer_type(&binary.right, source)?;
             Some(if left.0 >= right.0 { left } else { right })
         }
+        // The generic annotator binds derived columns but can assign the
+        // argument type to SIGN or the first input type to NULLIF. Those
+        // types are not proof of an integer result in PostgreSQL. Keep the
+        // widths attached by the bottom-up division and bitwise rewrites.
+        Expression::Column(_) | Expression::IntDiv(_) => {
+            expression.inferred_type().and_then(canonical_integer_type)
+        }
+        Expression::Function(f)
+            if matches!(
+                f.name.as_str(),
+                "bitAnd" | "bitOr" | "bitXor" | "bitShiftLeft" | "bitShiftRight"
+            ) =>
+        {
+            f.inferred_type.as_ref().and_then(canonical_integer_type)
+        }
+        _ if source == DialectType::PostgreSQL => None,
         _ => expression.inferred_type().and_then(canonical_integer_type),
     }
 }
