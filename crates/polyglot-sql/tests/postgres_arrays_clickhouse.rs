@@ -120,3 +120,14 @@ fn array_comparisons_use_dimensions_to_break_ties() {
     assert_eq!(pg("SELECT ARRAY[[1,2]] < ARRAY[[1],[2]]"), "SELECT tuple(arrayFlatten([[1, 2]]), [2, 1, 2]) < tuple(arrayFlatten([[1], [2]]), [2, 2, 1])");
     assert_eq!(pg("SELECT ARRAY[1] < ARRAY[2]"), "SELECT [1] < [2]");
 }
+
+#[test]
+fn nested_array_rewrites_are_specific_to_the_clickhouse_target() {
+    let sql = "SELECT array_append(a, date_trunc('day', d))";
+    let out = transpile(sql, DialectType::PostgreSQL, DialectType::BigQuery).unwrap();
+    assert_eq!(out[0], "SELECT ARRAY_APPEND(a, DATE_TRUNC(d, day))");
+    assert_eq!(
+        pg("SELECT cardinality(array_append('{1}'::int[], 2))"),
+        "SELECT length(arrayFlatten(arrayPushBack(CAST(['1'] AS Array(Nullable(Int32))), 2)))"
+    );
+}
