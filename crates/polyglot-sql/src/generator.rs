@@ -8165,6 +8165,11 @@ impl Generator {
         if wrap_intersect {
             self.write(")");
         }
+        self.generate_set_op_distribution(
+            union.distribute_by.as_ref(),
+            union.cluster_by.as_ref(),
+            union.sort_by.as_ref(),
+        )?;
         // ORDER BY, LIMIT, OFFSET for the set operation
         if let Some(order_by) = &union.order_by {
             if self.config.pretty {
@@ -8182,42 +8187,6 @@ impl Generator {
             }
         }
         self.generate_set_op_limit_offset(union.limit.as_deref(), union.offset.as_deref())?;
-        // DISTRIBUTE BY (Hive/Spark)
-        if let Some(distribute_by) = &union.distribute_by {
-            self.write_space();
-            self.write_keyword("DISTRIBUTE BY");
-            self.write_space();
-            for (i, expr) in distribute_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_expression(expr)?;
-            }
-        }
-        // SORT BY (Hive/Spark)
-        if let Some(sort_by) = &union.sort_by {
-            self.write_space();
-            self.write_keyword("SORT BY");
-            self.write_space();
-            for (i, ord) in sort_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_ordered(ord)?;
-            }
-        }
-        // CLUSTER BY (Hive/Spark)
-        if let Some(cluster_by) = &union.cluster_by {
-            self.write_space();
-            self.write_keyword("CLUSTER BY");
-            self.write_space();
-            for (i, ord) in cluster_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_ordered(ord)?;
-            }
-        }
         Ok(())
     }
 
@@ -8350,6 +8319,11 @@ impl Generator {
             self.write_space();
         }
         self.generate_set_operand(&intersect.right)?;
+        self.generate_set_op_distribution(
+            intersect.distribute_by.as_ref(),
+            intersect.cluster_by.as_ref(),
+            intersect.sort_by.as_ref(),
+        )?;
         // ORDER BY, LIMIT, OFFSET for the set operation
         if let Some(order_by) = &intersect.order_by {
             if self.config.pretty {
@@ -8367,42 +8341,6 @@ impl Generator {
             }
         }
         self.generate_set_op_limit_offset(intersect.limit.as_deref(), intersect.offset.as_deref())?;
-        // DISTRIBUTE BY (Hive/Spark)
-        if let Some(distribute_by) = &intersect.distribute_by {
-            self.write_space();
-            self.write_keyword("DISTRIBUTE BY");
-            self.write_space();
-            for (i, expr) in distribute_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_expression(expr)?;
-            }
-        }
-        // SORT BY (Hive/Spark)
-        if let Some(sort_by) = &intersect.sort_by {
-            self.write_space();
-            self.write_keyword("SORT BY");
-            self.write_space();
-            for (i, ord) in sort_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_ordered(ord)?;
-            }
-        }
-        // CLUSTER BY (Hive/Spark)
-        if let Some(cluster_by) = &intersect.cluster_by {
-            self.write_space();
-            self.write_keyword("CLUSTER BY");
-            self.write_space();
-            for (i, ord) in cluster_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_ordered(ord)?;
-            }
-        }
         Ok(())
     }
 
@@ -8555,6 +8493,11 @@ impl Generator {
             self.write_space();
         }
         self.generate_set_operand(&except.right)?;
+        self.generate_set_op_distribution(
+            except.distribute_by.as_ref(),
+            except.cluster_by.as_ref(),
+            except.sort_by.as_ref(),
+        )?;
         // ORDER BY, LIMIT, OFFSET for the set operation
         if let Some(order_by) = &except.order_by {
             if self.config.pretty {
@@ -8572,42 +8515,6 @@ impl Generator {
             }
         }
         self.generate_set_op_limit_offset(except.limit.as_deref(), except.offset.as_deref())?;
-        // DISTRIBUTE BY (Hive/Spark)
-        if let Some(distribute_by) = &except.distribute_by {
-            self.write_space();
-            self.write_keyword("DISTRIBUTE BY");
-            self.write_space();
-            for (i, expr) in distribute_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_expression(expr)?;
-            }
-        }
-        // SORT BY (Hive/Spark)
-        if let Some(sort_by) = &except.sort_by {
-            self.write_space();
-            self.write_keyword("SORT BY");
-            self.write_space();
-            for (i, ord) in sort_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_ordered(ord)?;
-            }
-        }
-        // CLUSTER BY (Hive/Spark)
-        if let Some(cluster_by) = &except.cluster_by {
-            self.write_space();
-            self.write_keyword("CLUSTER BY");
-            self.write_space();
-            for (i, ord) in cluster_by.expressions.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.generate_ordered(ord)?;
-            }
-        }
         Ok(())
     }
 
@@ -37902,6 +37809,26 @@ impl Generator {
         for expr in &e.expressions {
             self.write_space();
             self.generate_expression(expr)?;
+        }
+        Ok(())
+    }
+
+    /// `DISTRIBUTE BY` / `CLUSTER BY` / `SORT BY` of a UNION / INTERSECT / EXCEPT (Hive/Spark).
+    /// They come before `LIMIT`.
+    fn generate_set_op_distribution(
+        &mut self,
+        distribute_by: Option<&DistributeBy>,
+        cluster_by: Option<&ClusterBy>,
+        sort_by: Option<&SortBy>,
+    ) -> Result<()> {
+        if let Some(distribute_by) = distribute_by {
+            self.write_clause_expressions("DISTRIBUTE BY", &distribute_by.expressions)?;
+        }
+        if let Some(cluster_by) = cluster_by {
+            self.write_order_clause("CLUSTER BY", &cluster_by.expressions, &[])?;
+        }
+        if let Some(sort_by) = sort_by {
+            self.write_order_clause("SORT BY", &sort_by.expressions, &[])?;
         }
         Ok(())
     }

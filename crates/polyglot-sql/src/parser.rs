@@ -4791,8 +4791,12 @@ impl Parser {
                         inferred_type: None,
                     }))
                 } else {
-                    // LATERAL (table_function()) - parenthesized non-subquery
-                    let table_expr = self.parse_table_expression()?;
+                    // LATERAL (table_function()) - parenthesized non-subquery,
+                    // or LATERAL ((SELECT ...) UNION ...)
+                    let mut table_expr = self.parse_table_expression()?;
+                    if matches!(table_expr, Expression::Subquery(_) | Expression::Paren(_)) {
+                        table_expr = self.parse_set_operation(table_expr)?;
+                    }
                     self.expect(TokenType::RParen)?;
                     Expression::Subquery(Box::new(Subquery {
                         this: table_expr,
@@ -5018,36 +5022,10 @@ impl Parser {
                 };
                 self.expect(TokenType::RParen)?;
                 let trailing = self.previous_trailing_comments().to_vec();
-                // Check for set operations after parenthesized query
-                // If there's a set operation, wrap query in Subquery first to preserve parens
-                // e.g., (SELECT 1) UNION (SELECT 2) - the left operand needs Subquery wrapper
-                let result = if self.check(TokenType::Union)
-                    || self.check(TokenType::Intersect)
-                    || self.check(TokenType::Except)
-                {
-                    let left = Expression::Subquery(Box::new(Subquery {
-                        this: query,
-                        alias: None,
-                        column_aliases: Vec::new(),
-                        alias_explicit_as: false,
-                        alias_keyword: None,
-                        order_by: None,
-                        limit: None,
-                        offset: None,
-                        lateral: false,
-                        modifiers_inside: false,
-                        trailing_comments: Vec::new(),
-                        distribute_by: None,
-                        sort_by: None,
-                        cluster_by: None,
-                        inferred_type: None,
-                    }));
-                    self.parse_set_operation(left)?
-                } else {
-                    query
-                };
+                // A set operation after the closing `)` is left to the caller: it combines the
+                // enclosing query, or the contents of the enclosing parentheses.
                 Expression::Subquery(Box::new(Subquery {
-                    this: result,
+                    this: query,
                     alias: None,
                     column_aliases: Vec::new(),
                     alias_explicit_as: false,
@@ -12467,8 +12445,25 @@ impl Parser {
         Ok((by_name, strict, corresponding, on_columns))
     }
 
-    /// Parse ORDER BY, LIMIT, OFFSET modifiers for set operations
+    /// Parse DISTRIBUTE BY, CLUSTER BY, SORT BY, ORDER BY, LIMIT, OFFSET modifiers for set operations
     fn parse_set_operation_modifiers(&mut self, expr: &mut Expression) -> Result<()> {
+        // Parse DISTRIBUTE BY, CLUSTER BY and SORT BY (Hive/Spark)
+        let distribute_by = if self.match_keywords(&[TokenType::Distribute, TokenType::By]) {
+            Some(self.parse_distribute_by()?)
+        } else {
+            None
+        };
+        let cluster_by = if self.match_keywords(&[TokenType::Cluster, TokenType::By]) {
+            Some(self.parse_cluster_by()?)
+        } else {
+            None
+        };
+        let sort_by = if self.match_keywords(&[TokenType::Sort, TokenType::By]) {
+            Some(self.parse_sort_by()?)
+        } else {
+            None
+        };
+
         // Parse ORDER BY
         let order_by = if self.match_token(TokenType::Order) {
             self.expect(TokenType::By)?;
@@ -12499,6 +12494,9 @@ impl Parser {
         // Apply modifiers to the outermost set operation
         match expr {
             Expression::Union(ref mut union) => {
+                union.distribute_by = distribute_by;
+                union.cluster_by = cluster_by;
+                union.sort_by = sort_by;
                 if order_by.is_some() {
                     union.order_by = order_by;
                 }
@@ -12510,6 +12508,9 @@ impl Parser {
                 }
             }
             Expression::Intersect(ref mut intersect) => {
+                intersect.distribute_by = distribute_by;
+                intersect.cluster_by = cluster_by;
+                intersect.sort_by = sort_by;
                 if order_by.is_some() {
                     intersect.order_by = order_by;
                 }
@@ -12521,6 +12522,9 @@ impl Parser {
                 }
             }
             Expression::Except(ref mut except) => {
+                except.distribute_by = distribute_by;
+                except.cluster_by = cluster_by;
+                except.sort_by = sort_by;
                 if order_by.is_some() {
                     except.order_by = order_by;
                 }
