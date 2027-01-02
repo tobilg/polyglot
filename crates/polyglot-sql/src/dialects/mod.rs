@@ -1778,10 +1778,10 @@ fn transform_recursive_reference(
 
         // ===== Complex function expressions =====
         Expression::StrPosition(mut f) => {
-            f.this = Box::new(transform_recursive(*f.this, transform_fn)?);
+            f.this = Box::new(transform_recursive_dyn(*f.this, transform_fn)?);
             for arg in [&mut f.substr, &mut f.position, &mut f.occurrence] {
                 if let Some(value) = arg.take() {
-                    *arg = Some(Box::new(transform_recursive(*value, transform_fn)?));
+                    *arg = Some(Box::new(transform_recursive_dyn(*value, transform_fn)?));
                 }
             }
             Expression::StrPosition(f)
